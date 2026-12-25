@@ -1,7 +1,8 @@
 /** 事件流：events.jsonl 是全部状态的唯一真相源（R-02）。 */
 
-import { appendFileSync, readFileSync, existsSync, mkdirSync, openSync, writeSync, fsyncSync, closeSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, existsSync, mkdirSync, openSync, readSync, writeSync, fsyncSync, closeSync, unlinkSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { createHash, type Hash } from "node:crypto";
 import { invalidate as invalidateBoardCache } from "./cache-state.ts";
 import { STATUSES } from "./machine.ts";
 import { isProcessAlive, syncDirectorySafely } from "./platform.ts";
@@ -49,11 +50,41 @@ export function appendEvent(
   ev: Omit<GraphEvent, "ts"> & { ts?: string },
 ): GraphEvent {
   const rec: GraphEvent = { ts: ev.ts ?? nowIso(), ...ev } as GraphEvent;
-  appendFileSync(
-    join(root, "events.jsonl"),
-    JSON.stringify(rec) + "\n",
-    "utf8",
-  );
+  const key = resolve(root), file = join(root, "events.jsonl");
+  const cached = eventSnapshots.get(key);
+  let reusable = false;
+  try { reusable = !!cached?.appendSafe && cached.fingerprint === eventFileIdentity(file).fingerprint; }
+  catch { /* A missing or changed file must be validated on the next read. */ }
+  const serialized = JSON.stringify(rec) + "\n";
+  // Write and fsync the complete JSONL record before publishing the cache. This
+  // prevents a successful tool call from being followed by a torn event after
+  // a host crash or forced process termination.
+  const fd = openSync(file, "a");
+  try {
+    writeSync(fd, serialized, undefined, "utf8");
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  syncDirectorySafely(root);
+  if (cached) {
+    clearEventSnapshots(key);
+    if (reusable) {
+      try {
+        const after = eventFileIdentity(file);
+        if (after.bytes === cached.bytes + Buffer.byteLength(serialized) &&
+            after.fingerprint.split(':').slice(0, 2).join(':') === cached.fingerprint.split(':').slice(0, 2).join(':')) {
+          // Detach from the caller: appendEvent() still returns a mutable record.
+          const added = JSON.parse(serialized) as GraphEvent;
+          if (added.event && added.actor) {
+            const events = Object.freeze([...cached.events, ...freezeEventSnapshot([added])]);
+            storeEventSnapshot(key, { ...after, events, appendSafe: true,
+              prefixHash: cached.prefixHash.copy().update(serialized), lineCount: cached.lineCount + 1 });
+          }
+        }
+      } catch { /* Cache maintenance must not alter successful durable writes. */ }
+    }
+  }
   try {
     invalidateBoardCache(root);
   } catch {
@@ -65,8 +96,12 @@ export function appendEvent(
 export function readEvents(root: string): GraphEvent[] {
   const file = join(root, "events.jsonl");
   if (!existsSync(file)) return [];
+  return parseEventLines(readFileSync(file, "utf8"));
+}
+
+function parseEventLines(text: string, lineOffset = 0): GraphEvent[] {
   const out: GraphEvent[] = [];
-  const lines = readFileSync(file, "utf8").split("\n");
+  const lines = text.split("\n");
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
     if (!line) continue;
@@ -74,14 +109,109 @@ export function readEvents(root: string): GraphEvent[] {
     try {
       rec = JSON.parse(line);
     } catch {
-      throw new Error(`events.jsonl 第 ${i + 1} 行不是合法 JSON`);
+      throw new Error(`events.jsonl 第 ${lineOffset + i + 1} 行不是合法 JSON`);
     }
     if (!rec.event || !rec.actor) {
-      throw new Error(`events.jsonl 第 ${i + 1} 行缺少 event/actor 字段`);
+      throw new Error(`events.jsonl 第 ${lineOffset + i + 1} 行缺少 event/actor 字段`);
     }
     out.push(rec);
   }
   return out;
+}
+
+type EventSnapshot = { fingerprint: string; bytes: number; events: readonly GraphEvent[]; appendSafe: boolean; prefixHash: Hash; lineCount: number };
+const eventSnapshots = new Map<string, EventSnapshot>();
+const MAX_SNAPSHOT_ROOTS = 4;
+const MAX_SNAPSHOT_BYTES = 128 * 1024 * 1024;
+let snapshotBytes = 0;
+const EMPTY_SNAPSHOT: readonly GraphEvent[] = Object.freeze([]);
+
+/** Drop derived data only; the durable event file is never modified. */
+export function clearEventSnapshots(root?: string): void {
+  if (root === undefined) { eventSnapshots.clear(); snapshotBytes = 0; return; }
+  const key = resolve(root), prior = eventSnapshots.get(key);
+  if (prior) { snapshotBytes -= prior.bytes; eventSnapshots.delete(key); }
+}
+
+function eventFileIdentity(file: string) {
+  const st = statSync(file, { bigint: true });
+  return { bytes: Number(st.size), fingerprint: [st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs, st.birthtimeNs].join(':') };
+}
+
+function storeEventSnapshot(key: string, snapshot: EventSnapshot): void {
+  if (snapshot.bytes > MAX_SNAPSHOT_BYTES) return;
+  while (eventSnapshots.size >= MAX_SNAPSHOT_ROOTS || snapshotBytes + snapshot.bytes > MAX_SNAPSHOT_BYTES) {
+    const oldest = eventSnapshots.keys().next().value;
+    if (oldest === undefined) break;
+    clearEventSnapshots(oldest);
+  }
+  eventSnapshots.set(key, snapshot); snapshotBytes += snapshot.bytes;
+}
+
+/** A valid final record without a newline cannot safely accept a cached append. */
+function hasAppendBoundary(file: string, bytes: number): boolean {
+  if (!bytes) return true;
+  const fd = openSync(file, 'r');
+  try {
+    const last = Buffer.alloc(1);
+    return readSync(fd, last, 0, 1, bytes - 1) === 1 && last[0] === 10;
+  } finally { closeSync(fd); }
+}
+
+/** Iterative traversal avoids adding a recursion-depth limit to valid JSON logs. */
+function freezeEventSnapshot(events: GraphEvent[]): readonly GraphEvent[] {
+  const pending: object[] = [events];
+  while (pending.length) {
+    const item = pending.pop()!;
+    for (const value of Object.values(item)) if (value !== null && typeof value === 'object') pending.push(value);
+    Object.freeze(item);
+  }
+  return events;
+}
+
+/**
+ * Internal read-only view for projections and scheduling. Check disk metadata on
+ * every call; never return a cached good view after a corrupt or missing rewrite.
+ * readEvents() retains its independent, mutable return values for existing users.
+ */
+export function readEventSnapshot(root: string): readonly GraphEvent[] {
+  const key = resolve(root), file = join(key, 'events.jsonl');
+  let before: ReturnType<typeof eventFileIdentity>;
+  try { before = eventFileIdentity(file); }
+  catch (error) {
+    clearEventSnapshots(key);
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return EMPTY_SNAPSHOT;
+    throw error;
+  }
+  const cached = eventSnapshots.get(key);
+  if (cached?.fingerprint === before.fingerprint) {
+    eventSnapshots.delete(key); eventSnapshots.set(key, cached);
+    return cached.events;
+  }
+  clearEventSnapshots(key);
+  const raw = readFileSync(file);
+  let prefixHash = createHash('sha256');
+  let incremental = false;
+  if (cached?.appendSafe && raw.length > cached.bytes) {
+    // A larger file is not proof of append-only writing: verify every prefix byte.
+    // Hash in native code, then parse/freeze only the newly appended records.
+    prefixHash.update(raw.subarray(0, cached.bytes));
+    incremental = prefixHash.copy().digest('hex') === cached.prefixHash.copy().digest('hex');
+  }
+  const tail = incremental ? raw.subarray(cached!.bytes) : raw;
+  if (!incremental) prefixHash = createHash('sha256');
+  prefixHash.update(tail);
+  const additions = freezeEventSnapshot(parseEventLines(tail.toString('utf8'), incremental ? cached!.lineCount : 0));
+  const events = incremental ? Object.freeze([...cached!.events, ...additions]) : additions;
+  let lineCount = incremental ? cached!.lineCount : 0;
+  for (let offset = tail.indexOf(10); offset !== -1; offset = tail.indexOf(10, offset + 1)) lineCount++;
+  // A concurrent writer may have changed the file during parsing. Return this
+  // read, as before, but never label it as a reusable snapshot of the newer file.
+  let after: ReturnType<typeof eventFileIdentity>, appendSafe: boolean;
+  try { appendSafe = hasAppendBoundary(file, before.bytes); after = eventFileIdentity(file); } catch { return events; }
+  if (before.fingerprint !== after.fingerprint || before.bytes > MAX_SNAPSHOT_BYTES) return events;
+  storeEventSnapshot(key, { ...before, events, appendSafe, prefixHash, lineCount });
+  return events;
 }
 
 /**
@@ -90,7 +220,7 @@ export function readEvents(root: string): GraphEvent[] {
  * version.released → 状态 released；version.status_changed → 状态切换（g-135）。
  * 返回 Map<slug, { alive, meta }>，其中 alive=false 表示已删除。
  */
-export function replayVersionLanes(events: GraphEvent[]): Map<string, { alive: boolean; meta: Record<string, any> }> {
+export function replayVersionLanes(events: readonly GraphEvent[]): Map<string, { alive: boolean; meta: Record<string, any> }> {
   const lanes = new Map<string, { alive: boolean; meta: Record<string, any> }>();
   for (const ev of events) {
     if (ev.event === "version.created") {
@@ -161,7 +291,7 @@ export function replayVersionLanes(events: GraphEvent[]): Map<string, { alive: b
  * （goal.planned 视为 planning 阶段的隐式进入，覆盖规划期未显式迁移的补记场景。）
  * g-140：goal.deleted 为终态——replay 时标记已删除目标，后续事件忽略。
  */
-export function replayStatuses(events: GraphEvent[]): Map<string, string> {
+export function replayStatuses(events: readonly GraphEvent[]): Map<string, string> {
   const statuses = new Map<string, string>();
   for (const ev of events) {
     if (!ev.goal) continue;

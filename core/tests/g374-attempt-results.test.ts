@@ -283,7 +283,7 @@ test("g-374 F1：占位不得覆盖已截获的真实输出（keepExisting ⇒ �
   assert.equal(readFileSync(file, "utf8"), before, "已截获输出必须逐字保留");
   const skipped = resultsEvents(root, "attempt.results_skipped");
   assert.equal(skipped.length, 1);
-  assert.equal(skipped[0].details.reason, "existing-results-kept");
+  assert.equal(skipped[0].details.reason, "existing-real-results-kept");
 });
 
 // ============================================================================

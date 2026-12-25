@@ -133,8 +133,8 @@ export interface CanonicalRootOptions {
  *  g-363：带路径参数的命令一律走 `execFileSync` 的**参数数组**签名 —— 不经 shell，
  *  Windows 上不会出现「单引号不被 cmd.exe 剥离」而把引号当路径字符的问题。 */
 export const _gitRunner = {
-  execSync: (cmd: string, options: any) => execSync(cmd, options),
-  execFileSync: (file: string, args: string[], options: any) => execFileSync(file, args, options),
+  execSync: (cmd: string, options: any) => execSync(cmd, { ...options, windowsHide: true }),
+  execFileSync: (file: string, args: string[], options: any) => execFileSync(file, args, { ...options, windowsHide: true }),
 };
 
 /** Safe realpath: falls back to the lexical path when the target does not exist. */
@@ -216,29 +216,42 @@ function probeGitWorktree(
   const gitMtimeMs = getGitMtime(workspaceKey);
 
   try {
-    // First, verify this is a Git repo (any kind — main or linked worktree)
-    _gitRunner.execSync("git rev-parse --is-inside-work-tree", {
-      cwd: workspaceKey,
-      timeout: 5000,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    // A main tree has the same Git directory and common directory. Query all
+    // three paths once: enumerating every linked worktree is expensive even
+    // when the caller is only opening the main project's board.
+    let metadata: string[] | null = null;
+    try {
+      const lines = String(_gitRunner.execFileSync("git", ["rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-common-dir"], {
+        cwd: workspaceKey, timeout: 5000, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"],
+      })).trim().split(/\r?\n/);
+      if (lines.length === 3 && lines.every(line => line.trim()) && isAbsolute(lines[0]) && isAbsolute(lines[1])) metadata = lines;
+    } catch (error: any) {
+      // These failures already establish the legacy workspace-local fallback;
+      // do not spawn another Git process for a non-repository or missing Git.
+      if (error?.code === "ENOENT" || /not a git repository|must be run in a work tree/i.test(String(error?.stderr ?? ""))) throw error;
+      // Other failures may be unsupported metadata flags; retain discovery.
+    }
 
-    const rawOutput = _gitRunner.execSync("git worktree list --porcelain", {
-      cwd: workspaceKey,
-      timeout: 5000,
-      encoding: "utf8",
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-
-    // g-363: containing worktree root. `--show-toplevel` fails outside a work tree /
-    // for bare repos; the outer catch then yields null (workspace-local fallback),
-    // i.e. we never canonicalize when the worktree root is unknown.
-    const rawTop = _gitRunner.execSync("git rev-parse --show-toplevel", {
-      cwd: workspaceKey,
-      timeout: 5000,
-      encoding: "utf8",
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    let rawOutput: string | Buffer;
+    let rawTop: string | Buffer;
+    if (metadata) {
+      rawTop = metadata[0];
+      const mainTree = safeRealpath(resolve(workspaceKey, metadata[1])) === safeRealpath(resolve(workspaceKey, metadata[2]));
+      rawOutput = mainTree ? `worktree ${rawTop}\n` : _gitRunner.execSync("git worktree list --porcelain", {
+        cwd: workspaceKey, timeout: 5000, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"],
+      });
+    } else {
+      _gitRunner.execSync("git rev-parse --is-inside-work-tree", {
+        cwd: workspaceKey, timeout: 5000, stdio: ["pipe", "pipe", "pipe"],
+      });
+      rawOutput = _gitRunner.execSync("git worktree list --porcelain", {
+        cwd: workspaceKey, timeout: 5000, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"],
+      });
+      // --show-toplevel rejects bare repositories and non-worktree paths.
+      rawTop = _gitRunner.execSync("git rev-parse --show-toplevel", {
+        cwd: workspaceKey, timeout: 5000, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"],
+      });
+    }
 
     // Parse the first worktree entry (always the main worktree)
     const output = typeof rawOutput === "string" ? rawOutput : String(rawOutput);

@@ -226,7 +226,7 @@ test("g-374 F2：重复刷新 = 每次重写 + 每次归档；旧版逐字保留
   assert.equal(proj.summary?.truncated, false);
 });
 
-test("g-374 F2：同一秒内多次归档 ⇒ 追加 -2/-3 后缀（仍可枚举、不互相覆盖）", () => {
+test("g-374 F2：同一秒内多次归档 ⇒ 追加 -2/-3 后缀（仍可枚举、不互相覆盖）", (t) => {
   const { root, goal, goalFile, dir } = setup();
   seed(root, goal);
   for (let i = 0; i < 4; i++) {
@@ -241,9 +241,10 @@ test("g-374 F2：同一秒内多次归档 ⇒ 追加 -2/-3 后缀（仍可枚举
   ], "同秒冲突追加后缀且全部可枚举");
   assert.equal(resultsArchiveStamp(new Date(2026, 0, 1, 3, 3, 3)), "20260101T030303", "时间戳格式写死");
   // 时间戳会进文件名 ⇒ 非法形状必须回落到当前时间（防路径穿越），绝不按原样拼路径
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 0, 1, 3, 4, 5).getTime() });
   const evil = refreshGoalResults(root, goal, { actor: "human:gui", stamp: "../../escape" });
   assert.equal(evil.written, true);
-  assert.equal(basename(evil.archive!), `results-archive-${resultsArchiveStamp()}.md`, "非法 stamp 回落当前时间");
+  assert.equal(basename(evil.archive!), "results-archive-20260101T030405.md", "非法 stamp 回落当前时间");
   assert.equal(dirname(evil.archive!), dir, "归档绝不逃出目标目录");
 });
 

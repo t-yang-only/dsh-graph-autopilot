@@ -72,8 +72,10 @@
     // 单目标失败（状态冲突/网络错误）不中断其余目标；返回 { ok, failed } 结构化结果。
     // opts: { concurrency, fetchImpl, urlOf } —— fetchImpl/urlOf 可注入（测试与 kanban 的 graphUrlForActive）。
     async function runBatchAccept(goalIds, opts = {}) {
-      const ids = Array.isArray(goalIds) ? goalIds.filter((x) => typeof x === "string" && x) : [];
-      const concurrency = Math.max(1, Math.floor(opts.concurrency ?? 4));
+      const ids = Array.isArray(goalIds) ? [...new Set(goalIds.filter((x) => typeof x === "string" && x))] : [];
+      const requestedConcurrency = opts.concurrency ?? 4;
+      if (!Number.isFinite(requestedConcurrency) || requestedConcurrency < 1) throw new Error("Invalid batch concurrency");
+      const concurrency = Math.min(16, Math.floor(requestedConcurrency));
       const fetchImpl = opts.fetchImpl ?? fetch;
       const urlOf = opts.urlOf ?? ((p) => graphUrl(p));
       const ok = [];
@@ -88,7 +90,7 @@
             body: JSON.stringify({ goal: goalId }),
           });
           const data = await r.json();
-          if (data && (data.pending || data.ok)) return { goal: goalId, data };
+          if (r.ok !== false && data && (data.pending || data.ok)) return { goal: goalId, data };
           const err = new Error((data && data.error) || "unknown error");
           err.status = r.status;
           throw err;

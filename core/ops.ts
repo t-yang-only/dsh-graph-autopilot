@@ -1,6 +1,7 @@
 /** 核心操作：init / createGoal / setCriteria / transition / validate / rebuild。 */
 
 import { execFileSync } from "node:child_process";
+import { linkGateReport } from "./autopilot.ts";
 import {
   closeSync,
   copyFileSync,
@@ -39,8 +40,9 @@ import {
   type FileIdentitySnapshot,
 } from "./platform.ts";
 export { isWindows, setPlatformForTesting, withPlatformForTesting };
-import { join, basename, dirname, relative, resolve, isAbsolute, sep } from "node:path";
+import { join, basename, dirname, relative, resolve, isAbsolute, sep, delimiter } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
+import { homedir } from "node:os";
 import { parse as parseYaml } from "yaml";
 import {
   parseDoc,
@@ -79,7 +81,7 @@ export function normalizeAttemptStatusState(value: unknown): AttemptStatusState 
 
 import {
   appendEvent,
-  readEvents,
+  readEventSnapshot as readEvents,
   replayStatuses,
   replayVersionLanes,
   appendMemoryEvent,
@@ -384,6 +386,25 @@ export function readSupervisorSession(root: string): string | null {
  *  幂等由 claimSupervisor 把关（值未变不重复记事件）；本 op 每次调用都写 + 记事件。
  *  g-207：迁移到事务模板——锁保护下读-改-写，原子文件操作，事件先行。 */
 export function writeSupervisorSession(root: string, sessionId: string, actor: string): void {
+  updateSupervisorSession(root, sessionId, actor);
+}
+
+/** Compare the previously observed binding under the same lock as user claims. */
+export function claimSupervisorIfUnchanged(
+  root: string,
+  sessionId: string,
+  expectedSession: string | null,
+  actor: string,
+): boolean {
+  return updateSupervisorSession(root, sessionId, actor, { expectedSession, skipUnchanged: true });
+}
+
+function updateSupervisorSession(
+  root: string,
+  sessionId: string,
+  actor: string,
+  options: { expectedSession?: string | null; skipUnchanged?: boolean } = {},
+): boolean {
   if (!sessionId.trim()) throw new GraphError("session id 不能为空");
   const file = join(root, "project.yaml");
 
@@ -391,6 +412,11 @@ export function writeSupervisorSession(root: string, sessionId: string, actor: s
     { root, actor },
     { lockName: "project.yaml" },
     (ctx) => {
+      const current = readSupervisorSession(root);
+      if (Object.prototype.hasOwnProperty.call(options, "expectedSession") && current !== options.expectedSession) {
+        return { value: false, events: [] };
+      }
+      if (options.skipUnchanged && current === sessionId) return { value: true, events: [] };
       const text = existsSync(file) ? readFileSync(file, "utf8") : "";
       const lines = text.split("\n");
       const blockIdx = lines.findIndex((l) => /^supervisor:\s*$/.test(l));
@@ -417,7 +443,7 @@ export function writeSupervisorSession(root: string, sessionId: string, actor: s
         atomicWrite(file, trimmed ? `${trimmed}\n\n${block}\n` : `${block}\n`);
       }
       return {
-        value: undefined as void,
+        value: true,
         events: [{
           actor: ctx.actor,
           event: "supervisor.claimed",
@@ -430,6 +456,7 @@ export function writeSupervisorSession(root: string, sessionId: string, actor: s
   if (!result.ok) {
     throw new GraphError(`supervisor.session 写入失败（${result.phase}）：${result.error}`);
   }
+  return result.value;
 }
 
 /** 生成交接文档全文（g-117）：board 投影 + 长期记忆 + 常驻记忆环境事实段。
@@ -611,7 +638,7 @@ export function reportSupervisorStatus(root: string, line: string, actor: string
 }
 
 /** 读取 supervisor 最新一条状态摘要（事件流，坏行跳过）；无则 null。 */
-export function readSupervisorStatus(rootOrEvents: string | GraphEvent[]): string | null {
+export function readSupervisorStatus(rootOrEvents: string | readonly GraphEvent[]): string | null {
   let latest: string | null = null;
   try {
     const events = typeof rootOrEvents === "string" ? readEvents(rootOrEvents) : rootOrEvents;
@@ -627,7 +654,7 @@ export function readSupervisorStatus(rootOrEvents: string | GraphEvent[]): strin
 }
 
 /** 读取 supervisor 最新状态的时间戳（epoch ms；无则 null）——供客户端判断状态是否过期清空。 */
-export function readSupervisorStatusAt(rootOrEvents: string | GraphEvent[]): number | null {
+export function readSupervisorStatusAt(rootOrEvents: string | readonly GraphEvent[]): number | null {
   let latest: number | null = null;
   try {
     const events = typeof rootOrEvents === "string" ? readEvents(rootOrEvents) : rootOrEvents;
@@ -1526,10 +1553,10 @@ const GOAL_BODY = `
 （暂无）
 `;
 
-/** 连号 id：扫描所有目标（含已归档，g-234）的 frontmatter meta.id 取最大数字编号 +1（g-001…g-9999）。
+/** 连号 id：扫描所有目标与已预留编号取最大数字编号 +1。
  *  注意必须读 frontmatter 而非路径——真实仓库目录/文件名是 slug（如 goals/session-embed/），
  *  g-id 只存在于 meta.id（发现#24：按路径推导曾误生成 g-001 撞号）。
- *  历史上的随机 8 位 id（如 g-a92e1406、g-77647351）不匹配 \d{1,4}，自然跳过；
+ *  历史上的随机 8 位 id（如 g-a92e1406、g-77647351）不匹配连续编号，予以跳过；
  *  既有 id 永不改写（事件流引用它们，R-02）。 */
 export function nextGoalSeq(root: string): string {
   let max = 0;
@@ -1540,17 +1567,55 @@ export function nextGoalSeq(root: string): string {
     } catch {
       continue;
     }
-    const m = /^g-(\d{1,4})$/.exec(id);
+    const m = /^g-(\d{1,7})$/.exec(id);
     if (m) max = Math.max(max, parseInt(m[1], 10));
   }
+  const reservations = join(root, ".goal-id-reservations");
+  try {
+    const stat = lstatSync(reservations);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) throw new GraphError("目标编号预留目录必须是实际目录");
+    for (const id of readdirSync(reservations)) {
+      const m = /^g-(\d{1,7})$/.exec(id);
+      if (m) max = Math.max(max, parseInt(m[1], 10));
+    }
+  } catch (error: any) {
+    if (error?.code !== "ENOENT") throw error;
+  }
   return "g-" + String(max + 1).padStart(3, "0");
+}
+
+/**
+ * Reserve every allocated ID permanently.  The exclusive create is the
+ * cross-process arbitration point; a crashed creator leaves a harmless gap
+ * rather than letting a later creator reuse its ID.
+ */
+function reserveGoalSeq(root: string): string {
+  const reservations = join(root, ".goal-id-reservations");
+  mkdirSync(reservations, { recursive: true });
+  const stat = lstatSync(reservations);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new GraphError("目标编号预留目录必须是实际目录");
+  }
+  let seq = Number(nextGoalSeq(root).slice(2));
+  while (Number.isSafeInteger(seq) && seq <= 9_999_999) {
+    const id = "g-" + String(seq).padStart(3, "0");
+    try {
+      const fd = openSync(join(reservations, id), "wx");
+      closeSync(fd);
+      return id;
+    } catch (error: any) {
+      if (error?.code !== "EEXIST") throw error;
+      seq++;
+    }
+  }
+  throw new GraphError("无法预留新的目标编号");
 }
 
 export function createGoal(
   root: string,
   opts: { title: string; version?: string; description?: string; type?: string; actor: string },
 ): string {
-  const id = nextGoalSeq(root);
+  const id = reserveGoalSeq(root);
   // g-287：带 version（含 standalone）→ planning；无 version（进 backlog）→ draft。
   // 由此 `draft` 精确等价于「位于 backlog、尚未排期」，与 backlog 的迁移/建卡/派发禁令一致；
   // 独立目标不再创建即落 draft（原 g-137 行为会留下「非 backlog 的 draft」死角：既不可派发、界面也无入口转 planning）。
@@ -1790,8 +1855,20 @@ export function setGoalDirective(
   const file = findGoalFile(root, goalId);
   const doc = loadGoal(file);
   const trimmed = directive.trim();
+  setDirectiveBody(doc, trimmed);
+  // 事件先行
+  appendEvent(root, {
+    actor,
+    event: "goal.directive_set",
+    goal: goalId,
+    details: { directive: trimmed || null },
+  });
+  saveGoal(file, doc);
+}
+
+function setDirectiveBody(doc: GoalDoc, directive: string): void {
   // 防止 directive 内容包含 ## 标题破坏 section 边界（g-150 返工阻断项 #5）
-  const safe = sanitizeHeadingContent(trimmed);
+  const safe = sanitizeHeadingContent(directive);
   // 构造小节内容：有实质内容时以空行开头、换行结尾；无内容时保留占位注释
   const sectionContent = safe
     ? `\n${safe}\n\n`
@@ -1809,14 +1886,102 @@ export function setGoalDirective(
       doc.body = doc.body.replace(/\n*$/, "") + `\n\n## 最近指令\n${sectionContent}`;
     }
   }
-  // 事件先行
-  appendEvent(root, {
-    actor,
-    event: "goal.directive_set",
-    goal: goalId,
-    details: { directive: trimmed || null },
-  });
+}
+
+/**
+ * Replace the exact manager-owned block while leaving user-authored text intact.
+ * Legacy append chains are compacted only when every removed block is proven by
+ * the event history and a byte-for-byte backup has been saved first.
+ */
+export function setManagedGoalDirective(
+  root: string,
+  goalId: string,
+  directive: string,
+  actor: string,
+): { changed: boolean; compacted: number } {
+  if (typeof directive !== "string" || !directive.trim()) throw new GraphError("主管指令不能为空");
+  const file = findGoalFile(root, goalId);
+  const doc = loadGoal(file);
+  const raw = sectionText(doc.body, "最近指令")?.trim() ?? "";
+  const placeholder = "<!-- 下一次 attempt 生效的补充任务、边界和验收；新 attempt spawn 前自动读取注入 -->";
+  const previous = raw === placeholder ? "" : raw;
+  const nextManaged = sanitizeHeadingContent(directive.trim());
+  const tracked = typeof doc.meta.autopilot_managed_directive === "string"
+    ? doc.meta.autopilot_managed_directive : "";
+  let start = -1;
+  let matches = 0;
+  if (tracked) {
+    for (let pos = previous.indexOf(tracked); pos >= 0; pos = previous.indexOf(tracked, pos + 1)) {
+      const end = pos + tracked.length;
+      if ((pos === 0 || previous.slice(pos - 2, pos) === "\n\n")
+        && (end === previous.length || previous.slice(end, end + 2) === "\n\n")) {
+        start = pos;
+        matches++;
+      }
+    }
+  }
+
+  let next: string;
+  let compacted = 0;
+  let backupName: string | null = null;
+  // If the user copied an already-managed block, identical advice is still
+  // present; retain every copy without adding another one.
+  if (matches > 1 && tracked === nextManaged) return { changed: false, compacted: 0 };
+  if (matches === 1) {
+    next = previous.slice(0, start) + nextManaged + previous.slice(start + tracked.length);
+  } else {
+    let base = previous;
+    // A missing or nonmatching event history is never a reason to remove text.
+    if ((previous.match(/【主管(?:拆解方案|重新规划)】/g) ?? []).length >= 2) {
+      const events = readEvents(root).filter(e => e.goal === goalId && e.event === "goal.directive_set");
+      let cursor = previous;
+      let i = events.length - 1;
+      while (i > 0) {
+        const ev = events[i];
+        const prior = typeof events[i - 1].details?.directive === "string" ? events[i - 1].details.directive : "";
+        const value = typeof ev.details?.directive === "string" ? ev.details.directive : "";
+        const prefix = prior ? `${prior}\n\n` : "";
+        if (ev.actor !== "system:autopilot" || value !== cursor || !cursor.startsWith(prefix)
+          || !/^【主管(?:拆解方案|重新规划)】/.test(cursor.slice(prefix.length))) break;
+        cursor = prior;
+        compacted++;
+        i--;
+      }
+      if (compacted >= 2) {
+        const hash = createHash("sha256").update(previous, "utf8").digest("hex");
+        backupName = `manager-directive-history-${hash}.txt`;
+        const backup = join(dirname(file), backupName);
+        assertNoSymlinkPath(backup, true);
+        try {
+          const fd = openSync(backup, "wx", 0o600);
+          try { writeFileSync(fd, previous, "utf8"); fsyncSync(fd); } finally { closeSync(fd); }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST"
+            || !lstatSync(backup).isFile() || lstatSync(backup).isSymbolicLink()
+            || readFileSync(backup, "utf8") !== previous) throw error;
+        }
+        base = cursor;
+      } else {
+        compacted = 0;
+      }
+    }
+    next = base ? `${base}\n\n${nextManaged}` : nextManaged;
+  }
+
+  if (next === previous && tracked === nextManaged) return { changed: false, compacted: 0 };
+  doc.meta.autopilot_managed_directive = nextManaged;
+  setDirectiveBody(doc, next);
+  appendEvent(root, { actor, event: "goal.directive_set", goal: goalId, details: { directive: next || null } });
+  if (compacted && backupName) {
+    appendEvent(root, {
+      actor,
+      event: "autopilot.manager_directive_compaction_prepared",
+      goal: goalId,
+      details: { removed: compacted, backup: backupName },
+    });
+  }
   saveGoal(file, doc);
+  return { changed: true, compacted };
 }
 
 /** 设置/替换目标的「目标描述」——覆盖 `## 目标描述` 小节内容（g-260）。
@@ -1950,6 +2115,7 @@ export function transition(
     (e) => e.goal === id && e.event === "criteria.confirmed",
   );
   const from = doc.meta.status as string;
+  if (to === "in_progress" && from !== "in_progress") assertTaskLinkAdmission(root, id);
   assertTransition(doc.meta, to, {
     body: doc.body,
     criteriaConfirmed,
@@ -4847,6 +5013,13 @@ function attemptWorktreeEvidence(root: string, goalId: string, attemptId: string
  *   否则在启动 child 之前即拒绝——绝不先启动子代理再吞掉迁移失败。
  * 返回 status/needsTransition 供调用方决定是否落地真实迁移。
  */
+export function assertTaskLinkAdmission(root: string, goalId: string): void {
+  const report = linkGateReport(root, goalId);
+  if (report.blocked) {
+    throw new GraphError(`前置任务尚未完成交付裁决，不能开始 ${goalId}：${report.unsatisfied.map(c => `${c.from}（${c.from_status ?? "不存在"}）`).join("、")}`);
+  }
+}
+
 export function assertExecutionAdmission(
   root: string,
   goalId: string,
@@ -4858,6 +5031,7 @@ export function assertExecutionAdmission(
   }
   const doc = loadGoal(goalFile);
   const status = String(doc.meta.status ?? "");
+  assertTaskLinkAdmission(root, goalId);
   if (status === "draft") {
     throw new GraphError(`草稿目标未规划，不允许直接执行，请先排期进入版本或规划目标`);
   }
@@ -4921,6 +5095,136 @@ export function ensureExecutionInProgress(
   }
 }
 
+// ---- g-009：注入留痕（技能/预设「登记 → 落库 → 派发注入 → 事后可核对」的最后一环）----
+//
+// 实测背景：goal.md frontmatter 的 skill_refs / agent_preset 由负责人登记，派发时被拼进 attempt
+// brief；但**派发产物不留痕**（att-001 的 attempt.md 只记通用 brief、injected_cards 为空）⇒
+// 「这次到底注入了哪些技能与预设」只能读插件源码推断，无法从任何产物核对。本模块补上这一环：
+//   1) buildInjectionTrace：以**登记值**为唯一来源产出清单（逐字保留，不加工、不排序），使
+//      attempt.md / attempt.started 里的清单可与 frontmatter 逐字对账；
+//   2) 多根技能存在性核对：技能目录是多根的（~/.dsh/skills、~/.agents/skills、~/.claude/skills、
+//      工作区 .dsh/skills 等），"某个根下未命中"不等于"不存在"（本卡曾因只查一个根而误判
+//      ai-config 不存在）——所以告警文本写明「在哪些根下未命中」，并同时记录候选根中不存在、
+//      因此未被搜索的那些（诚实记录"没查哪里"，而不是把"没查"说成"没有"）；
+//   3) formatInjectionWarningsSection：把未命中的登记值做成 brief 里的**可见告警**（判据③：
+//      写入不存在的技能名必须可见告警，不得静默忽略）。
+// 边界：只读登记值 + 只读文件系统，不参与 prompt 语义；不改技能内容与预设语义。
+// 预设名按逐字留痕但**不做存在性判定**——DSH 内置预设可能不在任何本地预设目录里，
+// 仅凭文件系统判断会误报；技能判定则只依据"已枚举的根"。
+
+/** 单个已登记技能名的多根解析结果。 */
+export interface InjectionSkillResolution {
+  /** 逐字登记的技能名。 */
+  name: string;
+  /** 是否在某个已枚举的技能根下找到了 <root>/<name>/SKILL.md。 */
+  resolved: boolean;
+  /** 命中时的 SKILL.md 绝对路径；未命中为 null。 */
+  path: string | null;
+}
+
+/** 一次派发的注入留痕快照（落进 attempt.md meta 与 attempt.started 事件）。 */
+export interface InjectionTrace {
+  /** 逐字登记的技能清单（顺序不变）；[] 表示明确登记为空，而不是"未采集"。 */
+  skills: string[];
+  /** 逐字登记的预设名；未登记为 null。 */
+  preset: string | null;
+  /** 每个技能名的多根解析结果。 */
+  resolutions: InjectionSkillResolution[];
+  /** 本次判定实际枚举到的技能根（真实存在、已搜索）。 */
+  roots: string[];
+  /** 候选但不存在、因此未被搜索的根。 */
+  roots_missing: string[];
+  /** 可见告警（每个未命中的名字一条）。 */
+  warnings: string[];
+}
+
+function isExistingDirectory(p: string): boolean {
+  try { return statSync(p).isDirectory(); } catch { return false; }
+}
+
+function isExistingFile(p: string): boolean {
+  try { return statSync(p).isFile(); } catch { return false; }
+}
+
+/** 技能根候选（多根）：显式扩展优先，其后是各 Agent 根与工作区本地根。 */
+export function skillRootCandidates(opts?: {
+  workspace?: string;
+  home?: string;
+  dshHome?: string;
+  env?: NodeJS.ProcessEnv;
+}): string[] {
+  const env = opts?.env ?? process.env;
+  const home = opts?.home ?? homedir();
+  const dshHomeRaw = opts?.dshHome ?? (env.DSH_HOME && String(env.DSH_HOME).trim() ? String(env.DSH_HOME).trim() : join(home, ".dsh"));
+  const workspace = opts?.workspace ?? "";
+  const out: string[] = [];
+  const push = (p: string | undefined | null) => {
+    if (!p) return;
+    const abs = resolve(p);
+    if (!out.includes(abs)) out.push(abs);
+  };
+  // 显式扩展：把机器相关的母技能目录（如 <skills-root>）登记在环境变量里，避免把本机路径写进插件。
+  const extra = String(env.DSH_GRAPH_SKILL_ROOTS ?? env.DSH_SKILL_ROOTS ?? "");
+  for (const p of extra.split(delimiter).map((s) => s.trim()).filter(Boolean)) push(p);
+  push(join(dshHomeRaw, "skills"));
+  push(join(home, ".dsh", "skills"));
+  push(join(home, ".agents", "skills"));
+  push(join(home, ".claude", "skills"));
+  push(join(home, ".codex", "skills"));
+  if (workspace) {
+    push(join(workspace, ".dsh", "skills"));
+    push(join(workspace, ".agents", "skills"));
+  }
+  return out;
+}
+
+/**
+ * 以**登记值**（goal.md meta 的 skill_refs / agent_preset）为准生成注入留痕。
+ * opts.skillRoots 可显式指定根（测试与特殊部署用）；缺省走 skillRootCandidates 的多根候选。
+ */
+export function buildInjectionTrace(
+  meta: Record<string, any> | null | undefined,
+  opts?: { workspace?: string; home?: string; dshHome?: string; env?: NodeJS.ProcessEnv; skillRoots?: string[] },
+): InjectionTrace {
+  const m: Record<string, any> = (meta ?? {}) as Record<string, any>;
+  const skills = Array.isArray(m.skill_refs)
+    ? m.skill_refs.map((s: any) => String(s)).filter((s: string) => s.trim().length > 0)
+    : [];
+  const rawPreset = m.agent_preset;
+  const preset = rawPreset !== undefined && rawPreset !== null && String(rawPreset).trim() ? String(rawPreset) : null;
+  const candidates = (opts?.skillRoots ?? skillRootCandidates(opts ?? {})).map((p) => resolve(p));
+  const roots: string[] = [];
+  const roots_missing: string[] = [];
+  for (const c of candidates) (isExistingDirectory(c) ? roots : roots_missing).push(c);
+  const resolutions: InjectionSkillResolution[] = skills.map((name) => {
+    for (const root of roots) {
+      const p = join(root, name, "SKILL.md");
+      if (isExistingFile(p)) return { name, resolved: true, path: p };
+    }
+    return { name, resolved: false, path: null };
+  });
+  const warnings = resolutions
+    .filter((r) => !r.resolved)
+    .map(
+      (r) =>
+        `技能名「${r.name}」在已枚举的 ${roots.length} 个技能根下均未命中` +
+        `（已枚举：${roots.length ? roots.join("、") : "无"}；` +
+        `候选根中不存在、未搜索：${roots_missing.length ? roots_missing.join("、") : "无"}）`,
+    );
+  return { skills, preset, resolutions, roots, roots_missing, warnings };
+}
+
+/** 把未命中的登记值做成 brief 里的可见告警段；无告警时返回空字符串（不产生任何注入段）。 */
+export function formatInjectionWarningsSection(trace: InjectionTrace | null | undefined): string {
+  if (!trace || !trace.warnings.length) return "";
+  return [
+    "【技能登记核对未通过（必须处理）】以下登记名在已枚举的技能目录下均未命中——本次注入的是「名字」而非可用技能，不要据此假设其能力存在：",
+    ...trace.resolutions.filter((r) => !r.resolved).map((r) => `- ${r.name}`),
+    ...trace.warnings,
+    "处置：先与负责人核对 goal.md frontmatter 的 skill_refs 是否写错（技能目录是多根的，判定前须枚举全部根）；不要静默忽略本条告警。",
+  ].join("\n");
+}
+
 export function startAttempt(
   root: string,
   goalId: string,
@@ -4949,6 +5253,8 @@ export function startAttempt(
     worktreeReason?: string | null;
     /** g-289：探测状态摘要（clean/dirty/unknown），落盘到 attempt.md 和事件 */
     worktreeProbe?: { state: "clean" | "dirty" | "unknown"; error?: string } | null;
+    /** g-009：注入留痕（技能清单 + 预设名 + 多根核对结果）；提供时写入 attempt.md meta 与 attempt.started 事件 */
+    injectionTrace?: InjectionTrace | null;
   },
 ): string {
   // 校验 attemptBrief 类型（g-150 review 问题 4：必须是 string 或 undefined，不可是其他类型）
@@ -5065,6 +5371,20 @@ export function startAttempt(
   if (opts.injectedDirective && opts.injectedDirective.trim()) {
     meta.injected_directive = opts.injectedDirective.trim();
   }
+  // g-009：注入留痕——把「本次实际注入了哪些技能与预设」落进 attempt.md（判据①：产物可核对）。
+  // 清单逐字来自 goal.md frontmatter 的登记值；[] / null 是**明确登记为空**的意思（判据②的反向
+  // 对照正是靠它自证：登记为空 ⇒ 清单为空且 brief 无注入段），不是"未采集"。
+  if (opts.injectionTrace) {
+    const it = opts.injectionTrace;
+    meta.injected_skills = it.skills;
+    meta.injected_preset = it.preset;
+    meta.injection_check = {
+      resolutions: it.resolutions,
+      roots: it.roots,
+      roots_missing: it.roots_missing,
+      warnings: it.warnings,
+    };
+  }
   saveGoal(join(attDir, "attempt.md"), { meta, body: ATTEMPT_BODY });
   const details: Record<string, any> = {
     attempt: attId,
@@ -5102,6 +5422,19 @@ export function startAttempt(
     // g-150 范围扩展：记录注入的最近指令快照
     ...(opts.injectedDirective && opts.injectedDirective.trim()
       ? { injected_directive: opts.injectedDirective.trim() }
+      : {}),
+    // g-009：注入留痕与 attempt.md 同源同值（事件流侧同样可核对注入清单与核对告警）
+    ...(opts.injectionTrace
+      ? {
+          injected_skills: opts.injectionTrace.skills,
+          injected_preset: opts.injectionTrace.preset,
+          injection_check: {
+            resolutions: opts.injectionTrace.resolutions,
+            roots: opts.injectionTrace.roots,
+            roots_missing: opts.injectionTrace.roots_missing,
+            warnings: opts.injectionTrace.warnings,
+          },
+        }
       : {}),
   };
   appendEvent(root, {
@@ -5715,14 +6048,24 @@ export function writeAttemptResults(root: string, opts: WriteAttemptResultsOptio
       { root, actor, goal: goalId },
       { lockName: "results-" + goalId },
       () => {
-        if (keepExisting && existsSync(file)) {
+        // A late lifecycle callback can arrive after a real result was written.
+        // Never let an aborted/error/no-output placeholder erase that evidence.
+        // Normal non-placeholder epochs keep the historical last-wins behavior.
+        const existing = existsSync(file) ? readAttemptResultsFile(file, attempt) : null;
+        const stalePlaceholder = Boolean(
+          existing
+          && existing.placeholder === false
+          && (placeholder || abnormal),
+        );
+        if ((keepExisting || stalePlaceholder) && existsSync(file)) {
           return {
             value: { keptExisting: true },
             events: [{
               actor, event: "attempt.results_skipped", goal: goalId,
               details: {
                 attempt, child_id: childId, source, stop_reason: stopReason, writer: actor,
-                reason: "existing-results-kept", file, generated_at: generatedAt,
+                reason: stalePlaceholder ? "existing-real-results-kept" : "existing-results-kept",
+                file, generated_at: generatedAt,
               },
             }],
           };
@@ -7243,8 +7586,10 @@ export function moveGoal(
 export function archiveGoal(
   root: string,
   id: string,
-  opts: { actor: string },
+  opts: { actor: string; collection?: "trash" | "archive" },
 ): void {
+  const collection = opts.collection ?? "archive";
+  if (collection !== "trash" && collection !== "archive") throw new GraphError("invalid archive collection");
   const file = findGoalFile(root, id);
   const doc = loadGoal(file);
   const status = doc.meta.status as string;
@@ -7277,6 +7622,7 @@ export function archiveGoal(
   if (existsSync(targetFile)) throw new GraphError(`归档位置已存在：${targetFile}`);
   // 标记已归档
   doc.meta.archived = true;
+  doc.meta.archive_collection = collection;
   if (srcDir) {
     // [autopilot-fork] Windows 修复（同 moveGoal）：只建父目录，不预建目标目录本身。
     mkdirSync(dirname(dirname(targetFile)), { recursive: true });
@@ -7291,8 +7637,19 @@ export function archiveGoal(
     actor: opts.actor,
     event: "goal.archived",
     goal: id,
-    details: { from: relative(root, file), to: relative(root, targetFile), status },
+    details: { from: relative(root, file), to: relative(root, targetFile), status, collection },
   });
+}
+
+/** Move an archived goal into the recycle bin without moving or deleting its files. */
+export function moveArchivedGoalToTrash(root: string, id: string, actor: string): void {
+  const file = findGoalFile(root, id);
+  const doc = loadGoal(file);
+  if (!doc.meta.archived) throw new GraphError(`目标 ${id} 未归档，不能从归档移入回收站`);
+  if (doc.meta.archive_collection !== "archive") return;
+  doc.meta.archive_collection = "trash";
+  saveGoal(file, doc);
+  appendEvent(root, { actor, event: "goal.moved_to_trash", goal: id, details: { from: "archive", to: "trash" } });
 }
 
 /** 取消归档：移回原位置（版本 goals/、独立 goals/、backlog/），状态保持原样。
@@ -7337,6 +7694,7 @@ export function unarchiveGoal(
   if (existsSync(targetFile)) throw new GraphError(`恢复位置已存在：${targetFile}`);
   // 清除归档标记
   doc.meta.archived = false;
+  delete doc.meta.archive_collection;
   if (srcDir) {
     // [autopilot-fork] Windows 修复（同 moveGoal）：只建父目录，不预建目标目录本身。
     mkdirSync(dirname(dirname(targetFile)), { recursive: true });
@@ -7660,7 +8018,7 @@ function buildBoardGoalItem(root: string, file: string): BoardGoal {
     }
   }
   // 上下文卡片摘要（自有卡 + 该 goal 引用的共享卡；g-183 scope 区分）
-  const cards = goalCards(root, String(meta.id));
+  const cards = goalCardsForFile(root, file, doc);
   return {
     id: String(meta.id),
     title: String(meta.title ?? meta.id),
@@ -7915,7 +8273,7 @@ export function compareVersions(a: string = "", b: string = ""): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-export function boardProjection(root: string, opts?: { includeArchived?: boolean; events?: GraphEvent[]; lazy?: boolean }): {
+export function boardProjection(root: string, opts?: { includeArchived?: boolean; events?: readonly GraphEvent[]; lazy?: boolean }): {
   generated_at: string;
   versions: BoardVersion[];
   standalone: BoardGoal[];
@@ -8133,7 +8491,7 @@ export function boardProjection(root: string, opts?: { includeArchived?: boolean
  *  g-211：合并 readEvents 为单次文件读取与解析，复用内存事件数组给 supervisor 状态与 boardProjection。
  *  g-258：opts.lazy 控制是否首屏懒加载（活跃全量，折叠仅计数）。 */
 export function boardPayload(root: string, opts?: { includeArchived?: boolean; lazy?: boolean }) {
-  let events: GraphEvent[] = [];
+  let events: readonly GraphEvent[] = [];
   try {
     events = readEvents(root);
   } catch {
@@ -8154,7 +8512,10 @@ export function boardPayload(root: string, opts?: { includeArchived?: boolean; l
 /** 目标的上下文卡片摘要列表（看板子卡片）。
  *  g-183：自有卡（goal 目录扫描）+ 该 goal 引用的共享卡（共享池权威内容，scope=shared），同处展示。 */
 export function goalCards(root: string, goalId: string): Array<Record<string, any>> {
-  const file = findGoalFile(root, goalId);
+  return goalCardsForFile(root, findGoalFile(root, goalId));
+}
+
+function goalCardsForFile(root: string, file: string, goalDoc: GoalDoc = loadGoal(file)): Array<Record<string, any>> {
   const dir = basename(file) === "goal.md" ? dirname(file) : null;
   const out: Array<Record<string, any>> = [];
   const seen = new Set<string>();
@@ -8176,7 +8537,6 @@ export function goalCards(root: string, goalId: string): Array<Record<string, an
     }
   }
   // 共享引用：解析到共享池，追加展示（不重复数量，scope=shared 供客户端打共享标签）
-  const goalDoc = loadGoal(file);
   for (const ref of Array.isArray(goalDoc.meta.context_cards) ? goalDoc.meta.context_cards : []) {
     const id = String(ref);
     try { assertSafeId(id, "卡片 id"); } catch { continue; } // 统一安全解析：越界/恶意 ref 跳过（validate 报告）
@@ -9280,9 +9640,14 @@ export function resolveModelRoute(
   projectCfg: { provider: string | null; model: string | null; reasoning_effort?: string | null },
   globalCfg: { subagentProvider: string; subagentModel: string; subagentReasoningEffort?: string },
 ): { provider: string | null; model: string | null; reasoning_effort?: string | null } {
-  const provider = overrides?.provider ?? projectCfg.provider ?? globalCfg.subagentProvider ?? null;
-  const model = overrides?.model ?? projectCfg.model ?? globalCfg.subagentModel ?? null;
-  const reasoning_effort = overrides?.reasoning_effort ?? projectCfg.reasoning_effort ?? globalCfg.subagentReasoningEffort ?? null;
+  // Keep the route contract scalar before it crosses into dsh-subagent. A
+  // partially migrated settings form can expose objects/proxies; treating
+  // those as absent lets the parent route remain authoritative and avoids the
+  // opaque "descriptor is not losslessly JSON-serializable" admission failure.
+  const scalar = (value: unknown): string | null => typeof value === "string" && value.trim() !== "" ? value.trim() : null;
+  const provider = scalar(overrides?.provider) ?? scalar(projectCfg.provider) ?? scalar(globalCfg.subagentProvider);
+  const model = scalar(overrides?.model) ?? scalar(projectCfg.model) ?? scalar(globalCfg.subagentModel);
+  const reasoning_effort = scalar(overrides?.reasoning_effort) ?? scalar(projectCfg.reasoning_effort) ?? scalar(globalCfg.subagentReasoningEffort);
   const result: { provider: string | null; model: string | null; reasoning_effort?: string | null } = {
     provider: provider || null,
     model: model || null,

@@ -1,13 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
-  init, createGoal, setCriteria, findGoalFile, loadGoal,
-  stripAttemptReportSkeleton,
+  init, createGoal, setCriteria, findGoalFile, loadGoal, saveGoal,
+  stripAttemptReportSkeleton, readGoalDirective, setGoalDirective,
 } from "../ops.ts";
 import { readEvents } from "../events.ts";
+import { addLink, linkGateReport } from "../autopilot.ts";
 import { apply } from "../../dist/index.js";
 
 // g-374 F1：宿主侧零 token 截获（ctx.on("subagent/end")）的行为契约。
@@ -211,6 +213,53 @@ test("g-374 F1：非 continuable（local=false）事件跳过，不写文件", a
   assert.deepEqual(readdirSync(dir).filter((n) => n.startsWith("results-")), []);
 });
 
+test("g-374：目标已交付后迟到的 subagent/end 不得回写 aborted 结果", async () => {
+  const h = createHarness();
+  const { goal, dir } = prepare(h);
+  const res = await dispatch(h, goal);
+  const goalFile = findGoalFile(h.root, goal);
+  const goalDoc = loadGoal(goalFile);
+  goalDoc.meta.status = "delivered";
+  saveGoal(goalFile, goalDoc);
+
+  h.emit("subagent/end", {
+    id: "child-fixed-1", local: true, stopReason: "aborted",
+    lastAssistantMessage: [{ type: "text", text: "迟到的取消结果" }],
+  });
+
+  assert.deepEqual(readdirSync(dir).filter((n) => n.startsWith("results-")), [], "终态目标不得生成迟到结果占位");
+  const attempt = loadGoal(join(dir, "attempts", res.attempt, "attempt.md"));
+  assert.equal(attempt.meta.result, "pending", "迟到事件不得把 attempt 改成 failed");
+  const skipped = resultsEvents(h.root, "attempt.results_skipped");
+  assert.equal(skipped.at(-1)?.details?.reason, "goal_terminal_before_child_end");
+});
+
+test("g-374 F1：真实结果已落盘后，迟到的占位/异常回调不得覆盖证据", async () => {
+  const h = createHarness();
+  const { goal, dir } = prepare(h);
+  const res = await dispatch(h, goal);
+  const file = join(dir, `results-${res.attempt}.md`);
+
+  h.emit("subagent/end", {
+    id: "child-fixed-1", local: true, stopReason: "completed",
+    lastAssistantMessage: [{ type: "text", text: "真实交付证据" }],
+  });
+  const before = readFileSync(file, "utf8");
+  assert.match(before, /placeholder: false/);
+
+  // Simulate a late teardown callback from the same child.
+  h.emit("subagent/end", {
+    id: "child-fixed-1", local: true, stopReason: "aborted",
+    lastAssistantMessage: [],
+  });
+
+  assert.equal(readFileSync(file, "utf8"), before, "异常占位不得覆盖真实结果");
+  const skipped = resultsEvents(h.root, "attempt.results_skipped");
+  assert.equal(skipped.at(-1)?.details?.reason, "existing-real-results-kept");
+  const attempt = loadGoal(join(dir, "attempts", res.attempt, "attempt.md"));
+  assert.equal(attempt.meta.result, "completed", "迟到回调不得把已完成 attempt 改成 failed");
+});
+
 // ============================================================================
 // 多 epoch last-wins / 截断
 // ============================================================================
@@ -295,4 +344,241 @@ test("g-374 F1：事件回调对畸形 payload 健壮——绝不抛出（不得
   for (const bad of [undefined, null, {}, { id: 123 }, { id: "child-fixed-1" }, { id: "child-fixed-1", lastAssistantMessage: "not-array" }]) {
     assert.doesNotThrow(() => h.emit("subagent/end", bad), `畸形 payload 不得抛出：${JSON.stringify(bad)}`);
   }
+});
+
+for (const structured of [true, false]) {
+  test(`主管结束回调：${structured ? "结构化动作恢复阻塞" : "无结构化回复保留阻塞"}，且不依赖回调外层作用域`, async () => {
+    const h = createHarness();
+    const { goal } = prepare(h);
+    const file = findGoalFile(h.root, goal);
+    const doc = loadGoal(file);
+    doc.meta.status = "blocked";
+    doc.meta.blocked_from = "planning";
+    doc.meta.blocked_reason = "同一验收失败连续3次，交由主管重新规划";
+    saveGoal(file, doc);
+    const control = h.toolsByName.get("graph_ap_control")!;
+    const result = await control.execute({ action: "manager_run", workspace: h.ws }, h.execContext);
+    assert.equal(result.ok, true);
+    h.emit("subagent/end", { id: result.child_id, local: true, lastAssistantMessage: [{ type: "text", text: structured
+      ? JSON.stringify({ recommendations: [], links: [], blockedActions: [{ goal, action: "transition", to: "planning", reason: "改变方案后再验证" }] })
+      : "未提供结构化回复" }] });
+    assert.equal(readEvents(h.root).filter(e => e.event === "autopilot.manager_text_apply_failed").length, 0);
+    assert.equal(loadGoal(file).meta.status, structured ? "planning" : "blocked", "没有主管的有效决定，失败任务不能凭无效回复自动放行");
+    assert.ok(readEvents(h.root).some(e => e.event === (structured ? "autopilot.manager_blocked_actions_applied" : "autopilot.semantic_replan_requested")));
+  });
+}
+
+test("主管阻塞归档决定可落实，且保留历史，不宣称交付", async () => {
+  const h = createHarness(); const { goal } = prepare(h); const file = findGoalFile(h.root, goal);
+  const doc = loadGoal(file); doc.meta.status = "blocked"; doc.meta.blocked_from = "planning"; doc.meta.blocked_reason = "已确认不在当前项目范围"; saveGoal(file, doc);
+  const result = await h.toolsByName.get("graph_ap_control")!.execute({ action: "manager_run", workspace: h.ws }, h.execContext);
+  h.emit("subagent/end", { id: result.child_id, local: true, lastAssistantMessage: [{ type: "text", text: JSON.stringify({ blockedActions: [{ goal, action: "archive", reason: "取消无关范围" }] }) }] });
+  const archived = loadGoal(findGoalFile(h.root, goal));
+  assert.equal(archived.meta.archived, true);
+  assert.notEqual(archived.meta.status, "delivered");
+  assert.ok(readEvents(h.root).some(e => e.event === "autopilot.manager_blocked_actions_applied"));
+});
+
+test("主管不能通过归档放过未交付前置，拒绝原因必须可见", async () => {
+  const h = createHarness(); const { goal } = prepare(h); const file = findGoalFile(h.root, goal);
+  const downstream = createGoal(h.root, { title: "依赖该成果", version: "v1.0", actor: "test" });
+  addLink(h.root, { from: goal, to: downstream, kind: "end" }, "test");
+  const doc = loadGoal(file); doc.meta.status = "blocked"; doc.meta.blocked_from = "planning"; doc.meta.blocked_reason = "缺输入"; saveGoal(file, doc);
+  const result = await h.toolsByName.get("graph_ap_control")!.execute({ action: "manager_run", workspace: h.ws }, h.execContext);
+  h.emit("subagent/end", { id: result.child_id, local: true, lastAssistantMessage: [{ type: "text", text: JSON.stringify({ blockedActions: [{ goal, action: "archive", reason: "忽略前置" }] }) }] });
+  assert.equal(loadGoal(file).meta.status, "blocked"); assert.notEqual(loadGoal(file).meta.archived, true);
+  assert.equal(linkGateReport(h.root, downstream).blocked, true);
+  assert.ok(readEvents(h.root).some(e => e.event === "autopilot.manager_blocked_action_failed" && /下游前置/.test(String(e.details?.error))));
+});
+
+
+test("主管拆解阻塞：未明确恢复状态时保留阻塞和原目标交付门禁", async () => {
+  const h = createHarness(); const { goal } = prepare(h); const file = findGoalFile(h.root, goal);
+  const next = createGoal(h.root, { title: "等待原目标验收", version: "v1.0", actor: "test" });
+  addLink(h.root, { from: goal, to: next, kind: "end" }, "test");
+  const doc = loadGoal(file); doc.meta.status = "blocked"; doc.meta.blocked_from = "review"; doc.meta.blocked_reason = "范围太大，需要拆解"; saveGoal(file, doc);
+  const result = await h.toolsByName.get("graph_ap_control")!.execute({ action: "manager_run", workspace: h.ws }, h.execContext);
+  h.emit("subagent/end", { id: result.child_id, local: true, lastAssistantMessage: [{ type: "text", text: JSON.stringify({ blockedActions: [{ goal, action: "decompose", reason: "分阶段验证", instruction: "先补接口单测，再补端到端冒烟；每步附命令与输出，最后统一验收。" }] }) }] });
+  assert.equal(loadGoal(file).meta.status, "blocked");
+  assert.match(readGoalDirective(h.root, goal) ?? "", /先补接口单测/);
+  assert.equal(linkGateReport(h.root, next).blocked, true);
+  assert.ok(readEvents(h.root).some(e => e.event === "autopilot.manager_blocked_actions_applied"));
+});
+
+test("重复或更新主管拆解方案时保留用户指令，且不会无限追加", async () => {
+  const h = createHarness(); const { goal } = prepare(h); const file = findGoalFile(h.root, goal);
+  const next = createGoal(h.root, { title: "等待原目标验收", version: "v1.0", actor: "test" });
+  addLink(h.root, { from: goal, to: next, kind: "end" }, "test");
+  const doc = loadGoal(file); doc.meta.status = "blocked"; doc.meta.blocked_from = "review"; doc.meta.blocked_reason = "等待输入"; saveGoal(file, doc);
+  setGoalDirective(h.root, goal, "用户约束：保留现有配置。", "human:gui");
+  const applyPlan = async (instruction: string) => h.toolsByName.get("autopilot_manager_apply")!.execute({
+    workspace: h.ws, blockedActions: [{ goal, action: "decompose", reason: "等待输入", instruction }],
+  }, h.execContext);
+  assert.equal((await applyPlan("先核验输入，再补测试。")).ok, true);
+  const first = readGoalDirective(h.root, goal);
+  const firstEventCount = resultsEvents(h.root, "goal.directive_set").length;
+  assert.equal((await applyPlan("先核验输入，再补测试。")).ok, true);
+  assert.equal(readGoalDirective(h.root, goal), first, "相同方案应幂等");
+  assert.equal(resultsEvents(h.root, "goal.directive_set").length, firstEventCount, "相同方案不应重复写指令事件");
+  assert.equal((await applyPlan("核验输入后执行新验证。")).ok, true);
+  const current = readGoalDirective(h.root, goal) ?? "";
+  assert.match(current, /用户约束：保留现有配置/);
+  assert.match(current, /核验输入后执行新验证/);
+  assert.doesNotMatch(current, /先核验输入，再补测试/);
+  assert.equal(loadGoal(file).meta.status, "blocked");
+  assert.equal(linkGateReport(h.root, next).blocked, true);
+});
+
+test("主管更新方案时保留用户在旧方案前后加入的文字", async () => {
+  const h = createHarness(); const { goal } = prepare(h); const file = findGoalFile(h.root, goal);
+  const doc = loadGoal(file); doc.meta.status = "blocked"; doc.meta.blocked_from = "review"; doc.meta.blocked_reason = "等待输入"; saveGoal(file, doc);
+  const applyPlan = (instruction: string) => h.toolsByName.get("autopilot_manager_apply")!.execute({
+    workspace: h.ws, blockedActions: [{ goal, action: "decompose", instruction }],
+  }, h.execContext);
+  setGoalDirective(h.root, goal, "用户原始约束", "human:gui");
+  await applyPlan("原主管方案");
+  const current = readGoalDirective(h.root, goal) ?? "";
+  setGoalDirective(h.root, goal, `${current}\n\n用户随后补充：保留备份。`, "human:gui");
+  await applyPlan("新主管方案");
+  const updated = readGoalDirective(h.root, goal) ?? "";
+  assert.match(updated, /用户原始约束/);
+  assert.match(updated, /用户随后补充：保留备份/);
+  assert.match(updated, /新主管方案/);
+  assert.doesNotMatch(updated, /原主管方案/);
+});
+
+test("可证明由主管连续追加的旧方案先备份再收敛，用户前缀和事件历史保留", async () => {
+  const h = createHarness(); const { goal } = prepare(h); const file = findGoalFile(h.root, goal);
+  const doc = loadGoal(file); doc.meta.status = "blocked"; doc.meta.blocked_from = "review"; doc.meta.blocked_reason = "等待输入"; saveGoal(file, doc);
+  setGoalDirective(h.root, goal, "用户原有指令：不能覆盖配置。", "human:gui");
+  for (const text of ["旧方案甲", "旧方案乙", "旧方案丙"]) {
+    const previous = readGoalDirective(h.root, goal) ?? "";
+    setGoalDirective(h.root, goal, `${previous}\n\n【主管拆解方案】${text}`, "system:autopilot");
+  }
+  const oldDirective = readGoalDirective(h.root, goal) ?? "";
+  const beforeEvents = resultsEvents(h.root, "goal.directive_set").length;
+  const result = await h.toolsByName.get("autopilot_manager_apply")!.execute({
+    workspace: h.ws, blockedActions: [{ goal, action: "decompose", instruction: "新方案：等待输入后验证。" }],
+  }, h.execContext);
+  assert.equal(result.ok, true);
+  const updated = readGoalDirective(h.root, goal) ?? "";
+  assert.match(updated, /用户原有指令：不能覆盖配置/);
+  assert.match(updated, /新方案：等待输入后验证/);
+  assert.doesNotMatch(updated, /旧方案甲|旧方案乙|旧方案丙/);
+  const backup = readdirSync(dirname(file)).find(name => /^manager-directive-history-[a-f0-9]{64}\.txt$/.test(name));
+  assert.ok(backup, "旧指令必须先保留独立备份");
+  assert.equal(readFileSync(join(dirname(file), backup), "utf8"), oldDirective);
+  const events = resultsEvents(h.root, "goal.directive_set");
+  assert.equal(events.length, beforeEvents + 1);
+  assert.ok(events.some(e => e.details.directive === oldDirective), "旧事件历史应完整保留");
+  assert.equal(loadGoal(file).meta.status, "blocked");
+});
+
+test("不能证明来源的旧指令保持原样，主管方案只附加独立的新内容", async () => {
+  const h = createHarness(); const { goal } = prepare(h); const file = findGoalFile(h.root, goal);
+  const doc = loadGoal(file); doc.meta.status = "blocked"; doc.meta.blocked_from = "review"; doc.meta.blocked_reason = "等待输入"; saveGoal(file, doc);
+  const userText = "用户手写约束\n\n【主管拆解方案】这是用户自己保留的文字。";
+  setGoalDirective(h.root, goal, userText, "human:gui");
+  const result = await h.toolsByName.get("autopilot_manager_apply")!.execute({
+    workspace: h.ws, blockedActions: [{ goal, action: "decompose", instruction: "新的主管建议。" }],
+  }, h.execContext);
+  assert.equal(result.ok, true);
+  assert.ok((readGoalDirective(h.root, goal) ?? "").startsWith(userText));
+  assert.equal(readdirSync(dirname(file)).filter(name => name.startsWith("manager-directive-history-")).length, 0);
+});
+
+test("用户复制了主管方案时，相同方案不得因多处匹配再次增长", async () => {
+  const h = createHarness(); const { goal } = prepare(h); const file = findGoalFile(h.root, goal);
+  const doc = loadGoal(file); doc.meta.status = "blocked"; doc.meta.blocked_from = "review"; doc.meta.blocked_reason = "等待输入"; saveGoal(file, doc);
+  const applyPlan = () => h.toolsByName.get("autopilot_manager_apply")!.execute({
+    workspace: h.ws, blockedActions: [{ goal, action: "decompose", instruction: "不重复的方案" }],
+  }, h.execContext);
+  await applyPlan();
+  const first = readGoalDirective(h.root, goal) ?? "";
+  setGoalDirective(h.root, goal, `${first}\n\n用户复制保留：\n\n${first}`, "human:gui");
+  const userText = readGoalDirective(h.root, goal);
+  await applyPlan();
+  await applyPlan();
+  assert.equal(readGoalDirective(h.root, goal), userText, "同一方案存在多次时保持原文，不继续追加");
+});
+
+test("旧方案备份发生冲突时保留原指令并向主管返回错误", async () => {
+  const h = createHarness(); const { goal } = prepare(h); const file = findGoalFile(h.root, goal);
+  const doc = loadGoal(file); doc.meta.status = "blocked"; doc.meta.blocked_from = "review"; doc.meta.blocked_reason = "等待输入"; saveGoal(file, doc);
+  setGoalDirective(h.root, goal, "用户指令", "human:gui");
+  for (const text of ["旧一", "旧二"]) {
+    setGoalDirective(h.root, goal, `${readGoalDirective(h.root, goal)}\n\n【主管拆解方案】${text}`, "system:autopilot");
+  }
+  const old = readGoalDirective(h.root, goal) ?? "";
+  const hash = createHash("sha256").update(old, "utf8").digest("hex");
+  const backup = join(dirname(file), `manager-directive-history-${hash}.txt`);
+  writeFileSync(backup, "已存在的不同内容", "utf8");
+  const result = await h.toolsByName.get("autopilot_manager_apply")!.execute({
+    workspace: h.ws, blockedActions: [{ goal, action: "decompose", instruction: "新建议" }],
+  }, h.execContext);
+  assert.equal(result.ok, false);
+  assert.equal(readGoalDirective(h.root, goal), old);
+  assert.equal(readFileSync(backup, "utf8"), "已存在的不同内容");
+  assert.ok(readEvents(h.root).some(e => e.event === "autopilot.manager_blocked_action_failed"));
+});
+
+test("目标文件被人工直接修改后，旧事件链不能覆盖该修改", async () => {
+  const h = createHarness(); const { goal } = prepare(h); const file = findGoalFile(h.root, goal);
+  const doc = loadGoal(file); doc.meta.status = "blocked"; doc.meta.blocked_from = "review"; doc.meta.blocked_reason = "等待输入"; saveGoal(file, doc);
+  setGoalDirective(h.root, goal, "用户指令", "human:gui");
+  for (const text of ["旧一", "旧二"]) {
+    setGoalDirective(h.root, goal, `${readGoalDirective(h.root, goal)}\n\n【主管拆解方案】${text}`, "system:autopilot");
+  }
+  const modified = loadGoal(file);
+  modified.body = modified.body.replace("【主管拆解方案】旧二", "【主管拆解方案】旧二（用户直接补充）");
+  saveGoal(file, modified);
+  const userText = readGoalDirective(h.root, goal) ?? "";
+  const result = await h.toolsByName.get("autopilot_manager_apply")!.execute({
+    workspace: h.ws, blockedActions: [{ goal, action: "decompose", instruction: "新建议" }],
+  }, h.execContext);
+  assert.equal(result.ok, true);
+  assert.ok((readGoalDirective(h.root, goal) ?? "").startsWith(userText));
+  assert.match(readGoalDirective(h.root, goal) ?? "", /用户直接补充/);
+  assert.equal(readdirSync(dirname(file)).filter(name => name.startsWith("manager-directive-history-")).length, 0);
+});
+
+test("主管更新时保留用户指令中的 HTML 注释", async () => {
+  const h = createHarness(); const { goal } = prepare(h); const file = findGoalFile(h.root, goal);
+  const doc = loadGoal(file); doc.meta.status = "blocked"; doc.meta.blocked_from = "review"; doc.meta.blocked_reason = "等待输入"; saveGoal(file, doc);
+  setGoalDirective(h.root, goal, "用户指令\n\n<!-- 用户保留的隐藏备注 -->", "human:gui");
+  const applyPlan = (instruction: string) => h.toolsByName.get("autopilot_manager_apply")!.execute({
+    workspace: h.ws, blockedActions: [{ goal, action: "decompose", instruction }],
+  }, h.execContext);
+  await applyPlan("方案一");
+  await applyPlan("方案二");
+  assert.match(loadGoal(file).body, /<!-- 用户保留的隐藏备注 -->/);
+  assert.match(readGoalDirective(h.root, goal) ?? "", /方案二/);
+  assert.doesNotMatch(readGoalDirective(h.root, goal) ?? "", /方案一/);
+});
+
+test("主管拆解未给出执行方案：明确报错并保持阻塞", async () => {
+  const h = createHarness(); const { goal } = prepare(h); const file = findGoalFile(h.root, goal);
+  const doc = loadGoal(file); doc.meta.status = "blocked"; doc.meta.blocked_from = "review"; doc.meta.blocked_reason = "缺方案"; saveGoal(file, doc);
+  const result = await h.toolsByName.get("graph_ap_control")!.execute({ action: "manager_run", workspace: h.ws }, h.execContext);
+  h.emit("subagent/end", { id: result.child_id, local: true, lastAssistantMessage: [{ type: "text", text: JSON.stringify({ blockedActions: [{ goal, action: "decompose", reason: "需要拆解" }] }) }] });
+  assert.equal(loadGoal(file).meta.status, "blocked");
+  assert.ok(readEvents(h.root).some(e => e.event === "autopilot.manager_blocked_action_failed" && /拆解/.test(String(e.details?.error))));
+});
+
+
+test("主管明确保持blocked时不得默认放行，指令和原因应持久化", async () => {
+  const h = createHarness(); const { goal } = prepare(h); const file = findGoalFile(h.root, goal);
+  const d = loadGoal(file); d.meta.status = "blocked"; d.meta.blocked_from = "review"; d.meta.blocked_reason = "等待外发授权"; saveGoal(file, d);
+  const r = await h.toolsByName.get("graph_ap_control")!.execute({action:"manager_run",workspace:h.ws},h.execContext);
+  h.emit("subagent/end", {id:r.child_id,local:true,lastAssistantMessage:[{type:"text",text:JSON.stringify({blockedActions:[{goal,action:"transition",to:"blocked",reason:"缺真实外发授权，继续阻塞",instruction:"仅整理授权后的验证步骤，未获授权禁止外发。"}]})}]});
+  const meta=loadGoal(file).meta; assert.equal(meta.status,"blocked"); assert.equal(meta.blocked_from,"review"); assert.match(meta.blocked_reason,/缺真实外发授权/);
+  assert.match(readGoalDirective(h.root,goal)??"",/未获授权禁止外发/);
+  assert.ok(!readEvents(h.root).some(e=>e.event==="goal.transition"&&e.details?.from==="blocked"&&e.details?.to==="review"));
+});
+
+test("主管提供非法状态时明确拒绝，不默认解除阻塞", async () => {
+  const h=createHarness(); const {goal}=prepare(h);const file=findGoalFile(h.root,goal);const d=loadGoal(file);d.meta.status="blocked";d.meta.blocked_from="review";d.meta.blocked_reason="等待方案";saveGoal(file,d);
+  const r=await h.toolsByName.get("graph_ap_control")!.execute({action:"manager_run",workspace:h.ws},h.execContext);
+  h.emit("subagent/end",{id:r.child_id,local:true,lastAssistantMessage:[{type:"text",text:JSON.stringify({blockedActions:[{goal,action:"transition",to:"unknown-status",reason:"错误输入"}]})}]});
+  assert.equal(loadGoal(file).meta.status,"blocked");assert.ok(readEvents(h.root).some(e=>e.event==="autopilot.manager_blocked_action_failed"));
 });

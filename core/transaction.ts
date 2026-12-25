@@ -11,8 +11,10 @@
  * - 基本安全：越界/凭据/明显 symlink 安全检查保留。
  */
 
-import { readFileSync, existsSync, writeFileSync, rmSync, lstatSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, existsSync, writeFileSync, rmSync, lstatSync, openSync, fsyncSync, closeSync, linkSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import { randomUUID } from "node:crypto";
 import { appendEvent, nowIso, type GraphEvent } from "./events.ts";
 import { GraphError } from "./machine.ts";
 import { replaceFileAtomic, isProcessAlive } from "./platform.ts";
@@ -74,15 +76,63 @@ function lockFilePath(root: string, name: string): string {
   return join(root, `.lock.${name}`);
 }
 
+// SQLite provides an OS-backed lock which is released if the reclaimer dies.
+// Only recovery uses this gate; normal operations keep the existing lock file.
+function reclaimDeadLock(lockPath: string): void {
+  const gatePath = join(dirname(lockPath), ".graph-lock-recovery.sqlite");
+  try {
+    if (lstatSync(gatePath).isSymbolicLink()) throw new TxError("拒绝符号链接恢复锁数据库", "read");
+  } catch (error: any) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+  let db: DatabaseSync;
+  try {
+    const sqlite = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite") | undefined;
+    if (!sqlite?.DatabaseSync) throw new Error("当前宿主不支持 node:sqlite");
+    db = new sqlite.DatabaseSync(gatePath);
+  } catch (error: any) {
+    throw new TxError(`无法打开恢复锁数据库（${gatePath}）：${error?.message ?? error}`, "read");
+  }
+  let acquired = false;
+  try {
+    try {
+      db.exec("PRAGMA busy_timeout=100; BEGIN IMMEDIATE");
+    } catch (error: any) {
+      if (/database is locked|database is busy/i.test(String(error?.message ?? ""))) return;
+      throw new TxError(`恢复锁数据库异常（${gatePath}）：${error?.message ?? error}`, "read");
+    }
+    acquired = true;
+    let holder: string;
+    try { holder = readFileSync(lockPath, "utf8").trim(); }
+    catch (error: any) { if (error?.code === "ENOENT") return; throw error; }
+    if (!/^[1-9]\d*$/.test(holder)) return;
+    const holderPid = Number(holder);
+    if (!Number.isSafeInteger(holderPid) || holderPid === process.pid) return;
+    if (!isProcessAlive(holderPid)) rmSync(lockPath);
+  } finally {
+    try { if (acquired) db.exec("ROLLBACK"); } finally { db.close(); }
+  }
+}
+
 function acquireLock(lockPath: string, timeoutMs: number = 5000): void {
   const start = Date.now();
   const pid = process.pid;
   while (true) {
     try {
-      // 原子写 PID 到锁文件（O_EXCL 语义通过 writeFileSync + 异常捕获模拟）
-      writeFileSync(lockPath, String(pid), { flag: "wx" });
+      // Link a completely written owner file atomically. A crash must not
+      // expose an empty lock whose owner cannot be diagnosed.
+      const claimPath = `${lockPath}.claim.${pid}.${randomUUID()}`;
+      try {
+        writeFileSync(claimPath, String(pid), { flag: "wx" });
+        linkSync(claimPath, lockPath);
+      } finally {
+        try { rmSync(claimPath, { force: true }); } catch { /* orphan claim is harmless */ }
+      }
       return;
-    } catch {
+    } catch (error: any) {
+      if (error?.code !== "EEXIST") {
+        throw new TxError(`创建锁失败（${lockPath}）：${error?.code ?? error?.message ?? error}`, "read");
+      }
       // 锁被占用：检查是否过期（锁持有进程已死亡）
       if (existsSync(lockPath)) {
         try {
@@ -96,11 +146,8 @@ function acquireLock(lockPath: string, timeoutMs: number = 5000): void {
               alive = true; // 保守判存活，避免在 Windows 权限异常时误抢锁
             }
             if (!alive) {
-              // 进程已死：抢占锁
-              try {
-                writeFileSync(lockPath, String(pid), { flag: "w" });
-                return;
-              } catch { /* 竞争失败，继续轮询 */ }
+              // Recheck under the recovery gate before removing a dead lock.
+              reclaimDeadLock(lockPath);
             }
           }
           // holderPid === pid：同进程嵌套获取，视为死锁
@@ -113,7 +160,7 @@ function acquireLock(lockPath: string, timeoutMs: number = 5000): void {
         }
       }
       if (Date.now() - start > timeoutMs) {
-        throw new TxError(`获取锁超时（${lockPath}）`, "read", true);
+        throw new TxError(`获取锁超时（${lockPath}）；请检查锁持有者及恢复数据库`, "read", true);
       }
       // 退避
       const backoff = Math.min(100, 10 + Math.random() * 50);
@@ -138,9 +185,11 @@ export function withTx<T>(
 ): TxResult<T> | TxFailure {
   const lockPath = lockFilePath(ctx.root, opts.lockName);
   let phase: TxPhase = "validate";
+  let acquired = false;
   try {
     // 1. 加锁
     acquireLock(lockPath, opts.lockTimeoutMs ?? 5000);
+    acquired = true;
 
     // 2. 执行业务逻辑（在锁内）
     const result = fn(ctx);
@@ -156,7 +205,7 @@ export function withTx<T>(
     releaseLock(lockPath);
     return { ok: true, value: result.value, events };
   } catch (e) {
-    releaseLock(lockPath);
+    if (acquired) releaseLock(lockPath);
     if (e instanceof TxError) {
       return { ok: false, phase: e.phase, error: e.message, recoverable: e.recoverable };
     }
@@ -180,6 +229,8 @@ export function atomicWrite(file: string, content: string): void {
   const tmp = `${resolved}.tmp.${process.pid}`;
   try {
     writeFileSync(tmp, content, "utf8");
+    const fd = openSync(tmp, "r+");
+    try { fsyncSync(fd); } finally { closeSync(fd); }
     replaceFileAtomic(tmp, resolved);
   } catch (e) {
     try { if (existsSync(tmp)) rmSync(tmp, { force: true }); } catch { /* 忽略清理失败 */ }

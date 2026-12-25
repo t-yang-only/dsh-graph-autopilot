@@ -185,7 +185,7 @@ test("g-132 源契约：gear 入口 + SettingsModal 渲染 + 三态提示词 + �
   const modal = readFileSync(join(process.cwd(), "dsh-graph-host/lib/client/settings-modal.js"), "utf8");
   assert.match(modal, /g-132：workspace 看板设置弹窗/);
   assert.match(modal, /三态：default 继承 /);
-  assert.match(modal, /fetch\(graphUrl\("\/api\/dsh-graph\/settings"\)\)/);
+  assert.match(modal, /fetch\(graphUrl\("\/api\/dsh-graph\/settings", \{\}, props\.workspace\)\)/);
   assert.match(modal, /method: "POST"/);
   assert.match(modal, /"default", "override", "disable"/);
   assert.match(modal, /dgT\("settings\.editHint"\)/);
@@ -572,16 +572,16 @@ test("delete-card：删除后 goal 详情卡片消失 + card.deleted 事件（�
     { goal: goalId, title: "调研 A", kind: "text", scope: "goal" });
   const card = body.card;
   const goalHandler = routes.get("/api/dsh-graph/goal");
-  const goalDetail = () => {
+  const goalDetail = async () => {
     const res = fakeResponse();
-    goalHandler({ method: "GET", url: `/api/dsh-graph/goal?id=${goalId}`, on: () => {} }, res);
+    await goalHandler({ method: "GET", url: `/api/dsh-graph/goal?id=${goalId}`, on: () => {} }, res);
     return res._body;
   };
-  assert.ok(goalDetail().cards.some((c: any) => c.id === card), "删除前详情含该卡片");
+  assert.ok((await goalDetail()).cards.some((c: any) => c.id === card), "删除前详情含该卡片");
   const r = await post(routes, "/api/dsh-graph/delete-card", { goal: goalId, card });
   assert.equal(r.code, 200);
   assert.equal(r.body.ok, true);
-  assert.ok(!goalDetail().cards.some((c: any) => c.id === card), "删除后详情不再含该卡片");
+  assert.ok(!(await goalDetail()).cards.some((c: any) => c.id === card), "删除后详情不再含该卡片");
   const ev = readEvents(root).filter((e) => e.event === "card.deleted");
   assert.equal(ev.length, 1);
   assert.equal(ev[0].goal, goalId);
@@ -847,7 +847,7 @@ test("g-170 set-criteria：保留小节注释；goal 端点下发 criteria_items
   // goal 端点下发 criteria_items
   const handler = routes.get("/api/dsh-graph/goal");
   const res = fakeResponse();
-  handler({ method: "GET", url: `/api/dsh-graph/goal?id=${goalId}`, on: () => {} }, res);
+  await handler({ method: "GET", url: `/api/dsh-graph/goal?id=${goalId}`, on: () => {} }, res);
   assert.equal(res._code, 200);
   assert.deepEqual(res._body.criteria_items, ["1. 甲"]);
 });
@@ -1221,14 +1221,14 @@ test("g-148 GUI 两步执行链：transition 端点校验缺失参数", async ()
 
 // ===== g-113：client board 端点跟随请求 workspace（前端带 ?workspace= / body.workspace） =====
 
-test("g-113 board 端点跟随 ?workspace=：读该项目自己的 .dsh-graph，而非默认/进程 cwd 骨架", () => {
+test("g-113 board 端点跟随 ?workspace=：读该项目自己的 .dsh-graph，而非默认/进程 cwd 骨架", async () => {
   const base = mkdtempSync(join(tmpdir(), "dsh-graph-ws-"));
   const a = makeProject(base, "proj-a", "A 项目目标");
   const b = makeProject(base, "proj-b", "B 项目目标");
   const { routes } = setupNoConfigRoot(b.ws);
   const handler = routes.get("/api/dsh-graph");
   const res = fakeResponse();
-  handler({ method: "GET", url: "/api/dsh-graph?workspace=" + encodeURIComponent(b.ws) }, res);
+  await handler({ method: "GET", url: "/api/dsh-graph?workspace=" + encodeURIComponent(b.ws) }, res);
   assert.equal(res._code, 200);
   const titles = boardGoalTitles(res._body);
   assert.ok(titles.includes(b.title), "board 含 workspace 项目的目标");
@@ -1236,7 +1236,7 @@ test("g-113 board 端点跟随 ?workspace=：读该项目自己的 .dsh-graph，
   // 反向：workspace=a 使用独立请求上下文授权
   const handlerA = setupNoConfigRoot(a.ws).routes.get("/api/dsh-graph");
   const res2 = fakeResponse();
-  handlerA({ method: "GET", url: "/api/dsh-graph?workspace=" + encodeURIComponent(a.ws) }, res2);
+  await handlerA({ method: "GET", url: "/api/dsh-graph?workspace=" + encodeURIComponent(a.ws) }, res2);
   const titles2 = boardGoalTitles(res2._body);
   assert.ok(titles2.includes(a.title));
   assert.ok(!titles2.includes(b.title));
@@ -1277,14 +1277,14 @@ test("g-113 写端点同时接受 query 参数 workspace（前端 POST 也走 ?w
   assert.equal(ev.length, 1, "review.requested 落在 workspace 项目自己的 .dsh-graph");
 });
 
-test("g-113 board 端点接受 ?root= 别名（与 ?workspace= 等价，均指 workspace 根）", () => {
+test("g-113 board 端点接受 ?root= 别名（与 ?workspace= 等价，均指 workspace 根）", async () => {
   const base = mkdtempSync(join(tmpdir(), "dsh-graph-ws-"));
   const a = makeProject(base, "proj-a", "A 项目目标");
   const b = makeProject(base, "proj-b", "B 项目目标");
   const { routes } = setupNoConfigRoot(b.ws);
   const handler = routes.get("/api/dsh-graph");
   const res = fakeResponse();
-  handler({ method: "GET", url: "/api/dsh-graph?root=" + encodeURIComponent(b.ws) }, res);
+  await handler({ method: "GET", url: "/api/dsh-graph?root=" + encodeURIComponent(b.ws) }, res);
   assert.equal(res._code, 200);
   const titles = boardGoalTitles(res._body);
   assert.ok(titles.includes(b.title), "?root= 读到 workspace 项目目标");
@@ -1295,17 +1295,17 @@ test("g-113 无 workspace 参数时回退 config.root（现有行为不回归）
   const { root, routes, goalId } = setup(); // config.root = temp
   const handler = routes.get("/api/dsh-graph/goal");
   const res = fakeResponse();
-  handler({ method: "GET", url: "/api/dsh-graph/goal?id=" + encodeURIComponent(goalId) }, res);
+  await handler({ method: "GET", url: "/api/dsh-graph/goal?id=" + encodeURIComponent(goalId) }, res);
   assert.equal(res._code, 200);
   assert.equal(res._body.meta?.id, goalId, "无 workspace 时按 config.root 解析（绝对 root 覆盖兜底）");
 });
 
-test("g-113 端点触达全新 workspace 时自动 init 骨架（开箱即用，不落 profile 骨架）", () => {
+test("g-113 端点触达全新 workspace 时自动 init 骨架（开箱即用，不落 profile 骨架）", async () => {
   const freshWs = join(mkdtempSync(join(tmpdir(), "dsh-graph-fresh-")), "brand-new-proj");
   const { routes } = setupNoConfigRoot(freshWs);
   const handler = routes.get("/api/dsh-graph");
   const res = fakeResponse();
-  handler({ method: "GET", url: "/api/dsh-graph?workspace=" + encodeURIComponent(freshWs) }, res);
+  await handler({ method: "GET", url: "/api/dsh-graph?workspace=" + encodeURIComponent(freshWs) }, res);
   assert.equal(res._code, 200);
   assert.deepEqual(boardGoalTitles(res._body), [], "全新项目 board 返回空看板");
   for (const d of ["backlog", "goals", "versions", "memory/long-term"]) {
@@ -2959,7 +2959,7 @@ test("g-188 转到对话入口与 LiveStrip：事件隔离、主题反馈及安�
 });
 
 // g-189：真实 Git fixture 覆盖标准路径、branch/HEAD 证据与 REST 输出。
-test("g-189 REST fixture：标准 attempt worktree 可发现且 foreign 分支不归属", () => {
+test("g-189 REST fixture：标准 attempt worktree 可发现且 foreign 分支不归属", async () => {
   const ws = mkdtempSync(join(tmpdir(), "g189-git-"));
   execFileSync("git", ["init", "-q", ws]);
   execFileSync("git", ["-C", ws, "config", "user.email", "test@example.invalid"]);
@@ -2977,7 +2977,7 @@ test("g-189 REST fixture：标准 attempt worktree 可发现且 foreign 分支�
   const ctx: any = { get: (name: string) => name === "webServer" ? webServer : undefined, effect: (fn: any) => fn(), webServer, tools: { register: () => () => {}, get: () => ({}) } };
   apply(ctx, {});
   const req: any = fakeRequest("GET", null); req.url = `/api/dsh-graph/goal?id=${goalId}&workspace=${encodeURIComponent(ws)}`;
-  const res = fakeResponse(); routes.get("/api/dsh-graph/goal")(req, res);
+  const res = fakeResponse(); await routes.get("/api/dsh-graph/goal")(req, res);
   assert.equal(res._code, 200); assert.equal(res._body.attempts[0].id, attId);
   assert.equal(res._body.worktrees.items[attId].path, `.worktrees/${goalId}-att-01`);
 });
@@ -3792,7 +3792,7 @@ test("g-259 源契约：settings-modal.js 与 client.js 将 setRefreshInterval �
   const saveCode = modal.slice(saveStart, saveEnd);
 
   // setRefreshInterval 只能出现在 r.ok 检查之后
-  const postIndex = saveCode.indexOf('fetch(graphUrl("/api/dsh-graph/settings")');
+  const postIndex = saveCode.indexOf('fetch(graphUrl("/api/dsh-graph/settings", {}, props.workspace)');
   const okIndex = saveCode.indexOf("if (!r.ok)");
   const setRefreshIndex = saveCode.indexOf("setRefreshInterval(refreshIntervalInput)");
   assert.ok(postIndex > 0, "save 内存在 POST /api/dsh-graph/settings");
@@ -3816,7 +3816,7 @@ test("g-259 源契约：settings-modal.js 与 client.js 将 setRefreshInterval �
   const bOkIndex = bSaveCode.indexOf("if (!r.ok)");
   const bSetRefreshIndex = bSaveCode.indexOf("setRefreshInterval(refreshIntervalInput)");
   assert.ok(bSetRefreshIndex > bOkIndex, "bundle 中 setRefreshInterval 同样位于 r.ok 之后");
-  const bPreFetchCode = bSaveCode.slice(0, bSaveCode.indexOf('fetch(graphUrl("/api/dsh-graph/settings")'));
+  const bPreFetchCode = bSaveCode.slice(0, bSaveCode.indexOf('fetch(graphUrl("/api/dsh-graph/settings", {}, props.workspace)'));
   assert.equal(bPreFetchCode.includes("setRefreshInterval"), false, "bundle 中 fetch 发起前绝不调用 setRefreshInterval");
 });
 
@@ -3906,6 +3906,7 @@ test("g-259 行为模拟：判据 1~4 全覆盖（成功生效、校验失败零
       let saving = false;
       let refreshIntervalInput = ${JSON.stringify(refreshIntervalInput)};
       let baselineRef = { current: normalizeSettingsDraft(form, String(getRefreshInterval())) };
+      const isCurrent = () => true; const mgrBusy = false; const laneDraft = {};
 
       ${reqCloseSrc}
       ${saveSrc}

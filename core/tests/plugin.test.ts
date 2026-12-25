@@ -34,9 +34,10 @@ test("全部 graph_* 工具在 mock ctx 下可执行且输出无损 JSON", async
   };
   apply(ctx as any, { root });
   // 全量 graph_* 工具（g-374 新增 graph_write_results/graph_refresh_results；
-  // g-369 新增 3 个共享卡工具；v0.29 新增 graph_ap_control/graph_collab_post/graph_collab_read）
+  // g-369 新增 3 个共享卡工具；v0.29 新增 graph_ap_control/graph_collab_post/graph_collab_read；
+  // v0.48 新增 graph_check_criteria）
   const graphTools = registered.filter((d) => d.name.startsWith("graph_"));
-  assert.equal(graphTools.length, 52, "全量 graph_* 工具数（v0.29 起 52）");
+  assert.equal(graphTools.length, 56,"全量 graph_* 工具数（v0.63 起 56）");
   assert.equal(new Set(graphTools.map((d) => d.name)).size, graphTools.length, "graph_* 工具名无重复");
   // autopilot_* 面由自动驾驶层注册（run 形态定义，非 graph_* 面，另由自动驾驶专测覆盖）。
   const autopilotTools = registered.filter((d) => d.name.startsWith("autopilot_"));
@@ -101,6 +102,26 @@ test("全部 graph_* 工具在 mock ctx 下可执行且输出无损 JSON", async
   );
   const apControl = await call("graph_ap_control", { action: "status", workspace: root });
   assert.equal(apControl.ok, true);
+  const apTrash = await call("graph_ap_control", { action: "trash_list", workspace: root });
+  assert.equal(apTrash.ok, true);
+  assert.ok(Array.isArray(apTrash.stacks), "主对话全控必须能读取堆叠列表");
+  const enabled = await byName.get("graph_enable")!.execute({ workspace: root }, { ...exec, agent: { id: "enable-session", session: { id: "enable-session" } } });
+  assertLossless(enabled);
+  assert.equal(readSupervisorSession(root), "enable-session");
+  assert.ok(enabled.instructions.includes("GRAPH 主管"));
+  assert.throws(() => byName.get("graph_enable")!.execute({ workspace: root }, exec), /session id/);
+  assert.equal(enabled.ok, true);
+  assert.equal(enabled.enabled, true);
+  assert.equal(enabled.role, "GRAPH主管");
+  assert.equal(enabled.orchestration.managerEnabled, true);
+  assert.equal(enabled.orchestration.advanceMode, true);
+  assert.equal(enabled.orchestration.stewardEnabled, false);
+  const unifiedEnabled = await byName.get("graph_ap_control")!.run({ action: "enable", workspace: root }, { ...exec, agent: { id: "unified-session", session: { id: "unified-session" } } });
+  assertLossless(unifiedEnabled);
+  assert.equal(unifiedEnabled.role, "GRAPH主管");
+  assert.equal(unifiedEnabled.orchestration.managerEnabled, true);
+  assert.equal(unifiedEnabled.orchestration.advanceMode, true);
+  assert.equal(unifiedEnabled.orchestration.stewardEnabled, false);
   const v = await call("graph_validate", {});
   assert.deepEqual(v.problems, []);
   const r = await call("graph_rebuild", {});
@@ -422,3 +443,5 @@ test("g-310 graph_update_settings：非法 patch 拒绝且原文件不变", asyn
   const events = readEvents(root);
   assert.ok(!events.some((e) => e.event === "project.config_set"));
 });
+
+

@@ -11,24 +11,34 @@
       const [baseItems, setBaseItems] = React.useState(null);
       const [note, setNote] = React.useState(null);
       const [saving, setSaving] = React.useState(false);
+      const savingRef = React.useRef(false);
+      const ownerRef = React.useRef(null);
+      if (!ownerRef.current || ownerRef.current.goal !== goalId) ownerRef.current = { goal: goalId, active: true };
+      const owner = ownerRef.current;
+      const isCurrent = () => ownerRef.current === owner && owner.active;
+      const requestClose = () => { if (!savingRef.current) onClose?.(); };
 
       // g-181：backdrop 误关保护——组件顶部调用（多分支共享同一 guard，保持 Hook 顺序稳定）
-      const backdropGuard = useBackdropClose(onClose);
+      const backdropGuard = useBackdropClose(requestClose);
 
       // 与 core criteriaItems 同构的「N. 」编号前缀剥离（编辑行只保留原文）
       const stripNum = (s) => String(s).replace(/^\d+[.、)]\s*/, "");
 
       React.useEffect(() => {
+        owner.active = true;
+        setState({ loading: true }); setRows([]); setBaseItems(null); setNote(null);
         fetch(graphUrl("/api/dsh-graph/goal", { id: goalId }))
           .then((r) => r.json())
           .then((data) => {
+            if (!isCurrent()) return;
             if (data.error) { setState({ loading: false, error: data.error }); return; }
             const items = Array.isArray(data.criteria_items) ? data.criteria_items : [];
             setBaseItems(items);
             setRows(items.map(stripNum));
             setState({ loading: false, data });
           })
-          .catch((e) => setState({ loading: false, error: String(e) }));
+          .catch((e) => { if (isCurrent()) setState({ loading: false, error: String(e) }); });
+        return () => { owner.active = false; };
       }, [goalId]);
 
       const setRow = (i, v) => setRows(rows.map((r, j) => (j === i ? v : r)));
@@ -44,6 +54,8 @@
 
       // D8：保存携带 base_items；409 冲突 → 自动以本地内容覆盖服务器重试（force=true）
       const doSave = async () => {
+        if (savingRef.current) return;
+        savingRef.current = true;
         setSaving(true); setNote(null);
         const items = rows.map((s) => s.trim()).filter((s) => s !== "");
         const post = (force) => fetch(graphUrl("/api/dsh-graph/set-criteria"), {
@@ -53,14 +65,16 @@
         try {
           let r = await post(false);
           let data = await r.json();
+          if (!isCurrent()) return;
           if (r.status === 409) {
             // D8：并发变化 → 自动以本地编辑内容覆盖服务器，不静默丢弃本地修改
             setNote(dgT("criteria.conflict"));
             r = await post(true);
             data = await r.json();
+            if (!isCurrent()) return;
             if (data.ok) setNote(dgT("criteria.conflictResolved"));
           }
-          if (data.ok) {
+          if (r.ok && data.ok) {
             // D6：保存成功后清空该目标已有 localStorage 勾选
             try { localStorage.removeItem("dsh-graph.crit." + goalId); } catch {}
             window.dispatchEvent(new Event("dsh-graph.criteria-changed"));
@@ -71,22 +85,24 @@
             setNote(dgT("criteria.saveFail") + (data.error || dgT("drag.unknownError")));
           }
         } catch (e) {
-          setNote(dgT("drag.requestFail") + String(e?.message ?? e));
+          if (isCurrent()) setNote(dgT("drag.requestFail") + String(e?.message ?? e));
+        } finally {
+          savingRef.current = false;
+          if (isCurrent()) setSaving(false);
         }
-        setSaving(false);
       };
 
       if (state.loading) {
         return dgOverlay({ style: S.overlay, ...backdropGuard },
           h("div", { style: { ...S.modal, maxWidth: 620 }, onClick: (e) => e.stopPropagation() },
-            h("span", { className: "dg-close", style: S.close, onClick: onClose }, "✕"),
+            h("span", { className: "dg-close", style: S.close, onClick: requestClose }, "✕"),
             h("div", { style: { fontWeight: 700, fontSize: 15 } }, dgT("criteria.editTitle")),
             h("div", { style: { ...S.meta, marginTop: 6 } }, dgT("common.loading"))));
       }
       if (state.error) {
         return dgOverlay({ style: S.overlay, ...backdropGuard },
           h("div", { style: { ...S.modal, maxWidth: 620 }, onClick: (e) => e.stopPropagation() },
-            h("span", { className: "dg-close", style: S.close, onClick: onClose }, "✕"),
+            h("span", { className: "dg-close", style: S.close, onClick: requestClose }, "✕"),
             h("div", { style: { fontWeight: 700, fontSize: 15 } }, dgT("criteria.editTitle")),
             h("div", { style: { ...S.meta, marginTop: 6, color: "var(--dsw-alias-state-error-primary, #d66)" } }, dgT("kanban.error.fetch") + state.error)));
       }
@@ -95,11 +111,12 @@
         style: { ...S.btn, fontSize: 11, padding: "0 5px", flexShrink: 0, ...(extra ?? {}) },
         className: "dg-btn",
         title: tip,
-        onClick: (e) => { e.stopPropagation(); onClick(); },
+        disabled: saving,
+        onClick: (e) => { e.stopPropagation(); if (!savingRef.current) onClick(); },
       }, label);
       return dgOverlay({ style: S.overlay, ...backdropGuard },
         h("div", { style: { ...S.modal, maxWidth: 620 }, onClick: (e) => e.stopPropagation() },
-          h("span", { className: "dg-close", style: S.close, onClick: onClose }, "✕"),
+          h("span", { className: "dg-close", style: S.close, onClick: requestClose }, "✕"),
           h("div", { style: { fontWeight: 700, fontSize: 15 } }, dgT("criteria.editTitle")),
           goalTitle ? h("div", { style: { ...S.meta, marginTop: 2 } }, `${goalId} ｜ ${goalTitle}`) : null,
           // D6：进入编辑前明确告知保存后果
@@ -117,6 +134,7 @@
                     h("input", {
                       style: { ...S.promptInput, flex: 1 },
                       value: row,
+                      disabled: saving,
                       placeholder: dgT("criteria.placeholder"),
                       onChange: (e) => setRow(i, e.target.value),
                     }),
@@ -125,7 +143,7 @@
                     rowBtn("🗑", dgT("criteria.deleteItem"), () => removeRow(i))))),
           h("button", {
             style: { ...S.btn, marginTop: 8 }, className: "dg-btn",
-            onClick: addRow,
+            disabled: saving, onClick: addRow,
           }, dgT("criteria.addBtn")),
           h("div", { style: { display: "flex", gap: 6, marginTop: 12 } },
             h("button", {
@@ -134,7 +152,7 @@
             }, saving ? dgT("common.saving") : dgT("criteria.saveBtn")),
             h("button", {
               style: { ...S.btn, padding: "4px 14px", fontSize: 13 }, className: "dg-btn",
-              disabled: saving, onClick: onClose,
+              disabled: saving, onClick: requestClose,
             }, dgT("common.cancel"))),
           note ? h("div", { style: { ...S.meta, marginTop: 6, fontSize: 11 } }, note) : null));
     }

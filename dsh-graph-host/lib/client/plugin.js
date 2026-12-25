@@ -12,16 +12,24 @@
         const wsOf = (sid) => wsItems.find((w) => Array.isArray(w?.sessionIds)
           && w.sessionIds.includes(sid) && typeof w.path === "string" && w.path);
         // g-244：路径归一（去掉尾斜杠）。仅接受绝对路径，相对 cwd 会让服务端按进程 cwd 解析。
-        const normPath = (p) => (typeof p === "string" && p ? (p.replace(/\/+$/, "") || "/") : null);
+        const normPath = (p) => {
+          if (typeof p !== "string" || !p) return null;
+          const path = p.replace(/\\/g, "/");
+          if (/^[a-z]:\/$/i.test(path)) return path;
+          return path.replace(/\/+$/, "") || "/";
+        };
+        const isAbsolutePath = (p) => !!p && (/^\/(?!\/)/.test(p) || /^[a-z]:\//i.test(p) || /^\/\/[^/]+\/[^/]+(?:\/|$)/.test(p));
+        const pathKey = (p) => /^[a-z]:\//i.test(p) || p.startsWith("//") ? p.toLowerCase() : p;
         // g-244：cwd 落在某个已知 workspace 根之下（含 worktree 子目录）时，归一到最长的那个根。
         const wsRootOfPath = (p) => {
           const abs = normPath(p);
-          if (!abs || abs[0] !== "/") return null;
+          if (!isAbsolutePath(abs)) return null;
           let best = null;
           for (const w of wsItems) {
             const root = normPath(w?.path);
-            if (!root || root[0] !== "/") continue;
-            const hit = abs === root || abs.startsWith(root === "/" ? "/" : root + "/");
+            if (!isAbsolutePath(root)) continue;
+            const a = pathKey(abs), r = pathKey(root);
+            const hit = a === r || a.startsWith(r.endsWith("/") ? r : r + "/");
             if (hit && (best === null || root.length > best.length)) best = root;
           }
           return best;
@@ -75,7 +83,7 @@
             if (mapped?.path) return mapped.path;
             const item = byId(current);
             const cwd = normPath(item?.cwd);
-            if (cwd && cwd[0] === "/") {
+            if (isAbsolutePath(cwd)) {
               // g-244：谱系子会话（或 worktree 目录）的 cwd 归一到父工程根；
               // 无血缘的普通会话仍按自己的 cwd 解析，不改变 g-223 既有语义。
               const lineageParent = parentOf(current);
@@ -299,6 +307,7 @@
       // 否则旧/部分 profile 未激活其中任一服务时，整个看板 client apply 会被 runner 阻断。
       inject: ["slots", "sessions"],
       apply(ctx) {
+        if (typeof ctx.effect === "function") ctx.effect(() => installGraphBackgroundBudget(window));
         appCtx = ctx;
         sessionsRt = ctx.sessions ?? null;
         connectionRt = ctx.get?.("connection") ?? null;
@@ -323,6 +332,9 @@
             } catch { /* 静默 */ }
           });
         }
+        ctx.slots.inject("conversation.input.left", (sessionId) =>
+          ctx.slots.register({ name: "conversation.input.left", id: "dsh-graph-steward", order: 30 }, (props) => h(StewardComposerControls, { ...props, sessionId })),
+        );
         ctx.slots.inject("conversation.session.header.actions", () =>
           ctx.slots.register(
             { name: "conversation.session.header.actions", id: "dsh-graph-supervisor-badge", order: -9 },
@@ -334,7 +346,7 @@
             {
               name: "conversation.view",
               id: "dsh-graph-kanban",
-              order: 80,
+              order: 26,
               // g-230：locale-following thunk——resolveSlotLabel 对 function 求值，切语言时重算
               label: () => dgT("board.title"),
             },
@@ -342,7 +354,7 @@
           ),
         );
         // [v0.29] 问题 2：任务执行板页签 —— 与看板同处 conversation.view 页签行（「对话/轨迹/记忆/
-        // 上下文/任务台/…」那一排），标签「任务执行板」，order=81（紧随看板）。
+        // 上下文/任务台/…」那一排），标签「任务执行板」，order=27（紧随任务台，避开其它插件的80）。
         // 渲染 AgentsBoardView（工厂作用域；内部就是 v0.28 的 AgentsBoard，variant="tab"）：
         // 同一份 10s 轮询数据通道、同一套「↗ 转到对话 / 多选发消息 / LiveStrip 输出」能力；
         // 看板内已**不再内嵌**该行（避免两处重复）。
@@ -352,7 +364,7 @@
             {
               name: "conversation.view",
               id: AGENTS_TAB_ID,
-              order: 81,
+              order: 27,
               // [v0.29+] locale-following thunk（与看板页签同机制）
               label: () => dgT("agentsTab.title"),
             },

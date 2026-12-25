@@ -403,9 +403,9 @@
       const currentList = tab === "standing" ? standingList : onDemandList;
 
       return dgOverlay({ style: S.overlay, ...memoryGuard },
-        h("div", { style: { ...S.modal, minWidth: 460, maxWidth: 640, maxHeight: "85vh", display: "flex", flexDirection: "column" }, onClick: (e) => e.stopPropagation() },
+        h("div", { style: { ...S.modal, minWidth: 0, boxSizing: "border-box", maxWidth: 640, maxHeight: "85vh", display: "flex", flexDirection: "column" }, onClick: (e) => e.stopPropagation() },
           h("span", { className: "dg-close", style: S.close, onClick: props.onClose }, "✕"),
-          h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10, paddingRight: 24 } },
+          h("div", { style: { display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", justifyContent: "space-between", marginBottom: 10, paddingRight: 24 } },
             h("div", { style: { fontWeight: 700, fontSize: 16, display: "flex", alignItems: "center", gap: 8 } },
               dgT("memory.title"),
               h("span", { style: { ...S.meta, fontSize: 11, fontWeight: 400 } }, "(memory.jsonl)")),
@@ -413,7 +413,7 @@
               h("input", { type: "checkbox", checked: toolsEnabled, onChange: toggleTools }),
               toolsEnabled ? dgT("memory.toolsEnabled") : dgT("memory.toolsDisabled"))),
 
-          h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid rgba(128,128,128,.2)", marginBottom: 10 } },
+          h("div", { style: { display: "flex", flexWrap: "wrap", gap: 8, justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid rgba(128,128,128,.2)", marginBottom: 10 } },
             h("div", { style: { display: "flex", gap: 8 } },
               h("button", {
                 className: "dg-btn",

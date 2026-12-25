@@ -219,7 +219,7 @@ dsh-graph Windows 冒烟 | 平台=win32/x64 node=v24.13.0
 
 1. **两机 tarball sha256 逐字节一致**：WSL 侧产物 `c102aca6…`（414,102 B）== 负责人拷贝到
    Windows 的 `D:\workspace\play\dsh-graph-0.15.0.tgz`（414,102 B）。红线 3 满足。
-2. **已安装包 == tarball**：Windows 侧 `C:\Users\mingxuan\.dsh\profiles\web\node_modules\dsh-graph`
+2. **已安装包 == tarball**：Windows 侧 `C:\Users\<user>\.dsh\profiles\web\node_modules\dsh-graph`
    与 tarball 解包结果**文件清单 36/36 一致、内容 36/36 逐字节一致**（`cmp` 全等，0 差异）。
    即运行中的插件就是本次构建的产物，不存在"装错版本"。
 3. **运行中实例的产物指纹**：3100 实例（`npx @deepseek-ai/dsh@0.1.6-alpha.2 web --port 3100`）

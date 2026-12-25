@@ -278,7 +278,7 @@ dsh-graph Windows 冒烟 | 平台=win32/x64 node=v24.13.0
 安装来源=dsh-graph-0.16.0.tgz (实际版本 0.16.0)
 产物指纹=sha256:fe852e2353d5223ae6229bdc914eee32d8655df1c2fb96582a025dcd8e34f827  488218 B
 结果=PASS 通过10/失败0/告警0
-启动日志=C:\Users\mingxuan\AppData\Local\Temp\dsh-graph-win-smoke-1790319130406\_smoke\dsh-web.log
+启动日志=C:\Users\<user>\AppData\Local\Temp\dsh-graph-win-smoke-1790319130406\_smoke\dsh-web.log
 ```
 | 若未执行 | （本次**已执行**，此条不适用）若未执行则**必须写「Windows 未验证」并同步 README 平台声明（红线 1 例外条款）** |
 

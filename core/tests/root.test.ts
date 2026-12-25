@@ -151,7 +151,7 @@ test("g-116 单包 apply 同时注册 host（tools）与 client（webServer 路�
   // host 半边：28 个 graph_* 工具（g-117 新增 graph_handoff / graph_claim_supervisor；
   // g-119 新增 graph_bind_collect_card；g-118 新增 graph_help；g-141 新增 graph_rename_goal；g-110 新增 archive/unarchive；g-140 新增 delete；g-150 新增 graph_record_attempt_handoff；g-150 范围扩展新增 graph_set_directive / graph_add_comment；g-128 新增 graph_delete_card；g-158 新增 graph_set_goal_type；g-138 新增 graph_postpone_goal；g-183 新增 graph_store_attachment / graph_delete_attachment）
   const toolNames = registered.map((d) => d.name).filter((n) => n.startsWith("graph_"));
-  assert.equal(toolNames.length, 52, "单包注册 52 个 graph_* 工具（g-374 新增 graph_write_results/graph_refresh_results；g-369 新增 3 个共享卡工具；v0.29 新增 graph_ap_control/graph_collab_post/graph_collab_read）");
+  assert.equal(toolNames.length, 56,"单包注册 56 个 graph_* 工具（g-374 新增 graph_write_results/graph_refresh_results；g-369 新增 3 个共享卡工具；v0.29 新增 graph_ap_control/graph_collab_post/graph_collab_read；v0.48 新增 graph_check_criteria）");
   // client 半边：/api/dsh-graph* 全部端点（原 client 包 + g-110 archive/unarchive + g-140 delete + g-158 set-goal-type/create-goal type 透传）
   for (const p of ["/api/dsh-graph", "/api/dsh-graph/goal", "/api/dsh-graph/accept",
     "/api/dsh-graph/resolve-accept", "/api/dsh-graph/edit-description",
@@ -392,7 +392,7 @@ test("g-149 REST GET /api/dsh-graph 无 workspace 参数返回错误、不建骨
     end: (data: string) => { responseData = JSON.parse(data); },
   };
 
-  boardHandler(req, res);
+  await boardHandler(req, res);
 
   assert.equal(statusCode!, 400, "无 workspace 时返回 400");
   assert.ok(responseData.error.includes("workspace"), `错误提及 workspace: ${responseData.error}`);
@@ -469,7 +469,7 @@ test("g-149 REST GET /api/dsh-graph 有明确 workspace 时正常返回", async 
     end: (data: string) => { responseData = JSON.parse(data); },
   };
 
-  boardHandler(req, res);
+  await boardHandler(req, res);
 
   assert.equal(statusCode!, 200, "有 workspace 时返回 200");
   assert.ok(responseData, "有 workspace 时返回数据");
@@ -483,6 +483,7 @@ test("g-210 缓存命中：同一 workspace 多次调用不重复执行 git 子�
   const { mainDir, worktreeDir } = setupGitRepo(base, { linkedWorktree: true });
 
   const origExecSync = _gitRunner.execSync;
+  const origExecFileSync = _gitRunner.execFileSync;
   let execSyncCount = 0;
 
   try {
@@ -490,11 +491,15 @@ test("g-210 缓存命中：同一 workspace 多次调用不重复执行 git 子�
       execSyncCount++;
       return (origExecSync as any).apply(this, args);
     };
+    _gitRunner.execFileSync = function (...args: any[]) {
+      execSyncCount++;
+      return (origExecFileSync as any).apply(this, args);
+    };
 
     // 首次调用：未命中缓存，触发 git 子进程
     const res1 = resolveCanonicalRoot(undefined, worktreeDir!);
     const countAfterFirst = execSyncCount;
-    assert.ok(countAfterFirst >= 2, "首次调用执行 rev-parse 与 worktree list");
+    assert.ok(countAfterFirst >= 2, "关联工作树首次发现读取路径元数据并执行 worktree list");
 
     // 第二次、第三次调用：命中内存缓存，子进程执行次数不再增加
     const res2 = resolveCanonicalRoot(undefined, worktreeDir!);
@@ -510,6 +515,7 @@ test("g-210 缓存命中：同一 workspace 多次调用不重复执行 git 子�
     assert.equal(info1?.isLinkedWorktree, true);
   } finally {
     _gitRunner.execSync = origExecSync;
+    _gitRunner.execFileSync = origExecFileSync;
   }
 });
 
@@ -615,12 +621,17 @@ test("g-210 非 Git 仓库路径降级缓存：同一非 Git workspace 也缓存
   const base = mkdtempSync(join(tmpdir(), "g210-nongit-cache-"));
 
   const origExecSync = _gitRunner.execSync;
+  const origExecFileSync = _gitRunner.execFileSync;
   let execSyncCount = 0;
 
   try {
     _gitRunner.execSync = function (...args: any[]) {
       execSyncCount++;
       return (origExecSync as any).apply(this, args);
+    };
+    _gitRunner.execFileSync = function (...args: any[]) {
+      execSyncCount++;
+      return (origExecFileSync as any).apply(this, args);
     };
 
     const res1 = resolveCanonicalRoot(undefined, base);
@@ -634,6 +645,7 @@ test("g-210 非 Git 仓库路径降级缓存：同一非 Git workspace 也缓存
     assert.equal(execSyncCount, count1, "非 Git 目录重复调用命中缓存");
   } finally {
     _gitRunner.execSync = origExecSync;
+    _gitRunner.execFileSync = origExecFileSync;
   }
 });
 

@@ -15,7 +15,7 @@
       if (!sessionId || !supervisorSession || sessionId !== supervisorSession) return null;
       return h("span", {
         role: "status", title: dgT('supervisor.badgeTooltip'), "aria-label": dgT('supervisor.badgeTooltip'),
-        style: { display: "inline-flex", alignItems: "center", gap: 4, whiteSpace: "nowrap", borderRadius: 6, padding: "2px 7px", fontSize: 12, lineHeight: 1.4, flexShrink: 0, background: "var(--dsw-alias-fill-tsp-secondary, rgba(128,128,128,.15))", color: "var(--dsw-alias-label-secondary, inherit)" },
+        style: { display: "inline-flex", alignItems: "center", gap: 4, whiteSpace: "nowrap", borderRadius: 999, padding: "3px 9px", fontSize: 12, fontWeight: 700, lineHeight: 1.35, flexShrink: 0, background: "linear-gradient(135deg, rgba(69,132,255,.24), rgba(118,83,255,.2))", border: "1px solid rgba(120,165,255,.45)", color: "var(--dsw-alias-label-primary, #eaf2ff)", boxShadow: "0 2px 10px rgba(20,60,140,.18)" },
       }, dgT('supervisor.badge'));
     }
 

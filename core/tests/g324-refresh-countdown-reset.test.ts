@@ -69,6 +69,7 @@ function makeKanbanLoad(opts: any = {}) {
     forceFreshRef: { current: Boolean(opts.forceFresh) },
     currentEtagRef: { current: new Map(opts.etags ?? [[DIM, 'W/"e1"']]) },
     boardDataRef: { current: new Map(opts.retained ?? []) },
+    graphPageSnapshot: new Function(readFileSync(new URL('../../dsh-graph-host/lib/client/constants.js', import.meta.url), 'utf8').split('    // End page snapshots.')[0] + ';return graphPageSnapshot;')(),
     collapsedLanes: {},
     openReleased: {},
     reconcileRetainedBoardState,

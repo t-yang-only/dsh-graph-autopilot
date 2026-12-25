@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, realpathSync, mkdirSync } from "node:fs";
-import { resolve, relative, join, sep, dirname } from "node:path";
-import { appendEvent, readEvents, nowIso } from "./events.ts";
+import { existsSync, realpathSync, mkdirSync, statSync, readdirSync } from "node:fs";
+import { resolve, relative, join, sep, dirname, basename } from "node:path";
+import { appendEvent, readEventSnapshot as readEvents, nowIso } from "./events.ts";
 import { discoverGitWorktree, isScratchWorkspace } from "./root.ts";
 import { findGoalFile, loadGoal } from "./ops.ts";
 import { GraphError } from "./machine.ts";
@@ -15,7 +15,7 @@ export interface WorktreeCandidate {
 
 type GitTree = { path: string; head: string | null; branch: string | null };
 function git(cwd: string, args: string[]): string {
-  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  return execFileSync("git", args, { cwd, encoding: "utf8", windowsHide: true, timeout: 120_000, stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
 function trees(cwd: string): GitTree[] {
   const lines = git(cwd, ["worktree", "list", "--porcelain"]).split(/\r?\n/);
@@ -84,14 +84,156 @@ function parseAssociation(tree: GitTree): { assoc: { goal: string; attempt: stri
 }
 function candidateId(goal: string, attempt: string, path: string): string { return `${goal}:${attempt}:${path}`; }
 
-function resolveCodeWorkspace(root: string): string | null {
+const EVIDENCE_PATH_KEYS = new Set([
+  "codeRoot", "code_root", "workspace", "workspaceRoot", "workspace_root",
+  "root", "path", "worktree", "worktreePath", "worktree_path",
+  "canonical_root", "canonicalRoot", "mainWorktree", "main_worktree",
+  "cwd", "directory", "dir",
+]);
+
+function addEvidencePath(value: string, out: Set<string>): void {
+  // Structured fields can contain a path with spaces. Keep the full value
+  // after trimming only wrappers; prose fields are split below.
+  const trimmed = value.trim().replace(/^["'`]+|["'`]+$/g, "");
+  if (/^[A-Za-z]:[\\/]/.test(trimmed)) out.add(trimmed);
+}
+
+function pathStringsFromEvidence(value: unknown, out: Set<string>, depth = 0, key?: string): void {
+  if (depth > 4 || value === null || value === undefined) return;
+  if (typeof value === "string") {
+    if (key && EVIDENCE_PATH_KEYS.has(key)) addEvidencePath(value, out);
+    // Keep the extractor deliberately narrow: only absolute Windows paths are
+    // candidates for a sibling code repository. Prompt prose may contain
+    // arbitrary relative paths and must never steer admission.
+    const matches = value.match(/[A-Za-z]:[\\/](?:(?:[^\s"'<>|,;:()[\]{}，。；：、】）]+)|(?:\s(?=[^\s"'<>|,;:()[\]{}，。；：、】）]*[\\/])))+/g) ?? [];
+    for (const match of matches) {
+      addEvidencePath(match.replace(/[),.;:，。；】\]}]+$/g, ""), out);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value.slice(-64)) pathStringsFromEvidence(item, out, depth + 1, key);
+    return;
+  }
+  if (typeof value === "object") {
+    for (const [itemKey, item] of Object.entries(value as Record<string, unknown>).slice(-128)) {
+      pathStringsFromEvidence(item, out, depth + 1, itemKey);
+    }
+  }
+}
+
+function evidenceGitRoots(root: string): string[] {
+  const graphRoot = resolve(root);
+  const workspaceParent = resolve(dirname(graphRoot));
+  const parentPrefix = `${workspaceParent}${sep}`.toLowerCase();
+  const roots = new Set<string>();
+  const paths = new Set<string>();
+  try {
+    for (const event of readEvents(root).slice(-256)) pathStringsFromEvidence(event?.details, paths);
+  } catch {
+    // A damaged event stream must not make the worktree helper throw while
+    // deciding whether it can safely admit a task.
+  }
+  const gitRootFrom = (candidate: string): string | null => {
+    const initial = resolve(candidate);
+    const probes = [initial];
+    // Manager directives often concatenate a path and the next Chinese word:
+    // `D:\repo确认真实 Git 根`. If the exact path is absent, recover existing
+    // sibling directory names that are prefixes of the final segment. Every
+    // recovered candidate is still validated by Git below.
+    try {
+      if (!existsSync(initial)) {
+        const parent = dirname(initial);
+        const tail = basename(initial).toLowerCase();
+        if (existsSync(parent) && statSync(parent).isDirectory()) {
+          for (const entry of readdirSync(parent, { withFileTypes: true })) {
+            if (!entry.isDirectory()) continue;
+            const name = entry.name.toLowerCase();
+            if (tail.startsWith(name) && name.length >= 2) probes.push(join(parent, entry.name));
+          }
+        }
+      }
+    } catch {
+      // An unreadable evidence parent is simply not a usable Git candidate.
+    }
+    const seen = new Set<string>();
+    for (const start of probes) {
+      let probe = start;
+      for (let i = 0; i < 8; i++) {
+        const probeKey = probe.toLowerCase();
+        if (seen.has(probeKey)) break;
+        seen.add(probeKey);
+        if (!probeKey.startsWith(parentPrefix) && probeKey !== workspaceParent.toLowerCase()) break;
+        let current = probe;
+        try {
+          if (existsSync(current) && !statSync(current).isDirectory()) current = dirname(current);
+        } catch { current = dirname(current); }
+        const info = discoverGitWorktree(current);
+        if (info?.mainWorktree) return resolve(info.mainWorktree);
+        try {
+          const top = git(current, ["rev-parse", "--show-toplevel"]);
+          if (top) return resolve(top);
+        } catch { /* walk one parent; the evidence may point inside a worktree */ }
+        const next = dirname(current);
+        if (next === current) break;
+        probe = next;
+      }
+    }
+    return null;
+  };
+  for (const path of paths) {
+    const candidate = resolve(path);
+    const lower = candidate.toLowerCase();
+    if (!(lower.startsWith(parentPrefix) || lower === workspaceParent.toLowerCase())) continue;
+    const found = gitRootFrom(candidate);
+    if (found) roots.add(found);
+  }
+  return [...roots].sort();
+}
+
+function codeWorkspaceCandidates(root: string): string[] {
   const resolved = resolve(root);
-  // g-149 / 独立数据仓库支持：如果 root 名为 .dsh-graph，且其父目录是 Git 仓库，真正的工程代码库是父目录
+  const candidates = new Set<string>();
+  // g-149 / 独立数据仓库支持：如果 root 名为 .dsh-graph，且其父目录是 Git 仓库，真正的工程代码库是父目录。
+  // 恢复时 dsh-worktree 的缓存/忽略判定可能短暂返回 null；此处必须再用 Git 原生命令核对，
+  // 否则真实仓库会被错误当成“非 Git”，进而反复失败并堵塞泳道。
   const parent = dirname(resolved);
+  // A positive scratch verdict is an isolation boundary, not a discovery miss.
+  // rev-parse succeeds inside ignored directories by finding the enclosing repo.
+  if (isScratchWorkspace(parent)) return [];
   const parentInfo = discoverGitWorktree(parent);
-  if (parentInfo) return parentInfo.mainWorktree;
+  if (parentInfo) candidates.add(parentInfo.mainWorktree);
   const directInfo = discoverGitWorktree(resolved);
-  return directInfo ? directInfo.mainWorktree : null;
+  if (directInfo) candidates.add(directInfo.mainWorktree);
+  const directGitRoot = (cwd: string): string | null => {
+    if (isScratchWorkspace(cwd)) return null;
+    try {
+      const top = git(cwd, ["rev-parse", "--show-toplevel"]);
+      return top ? resolve(top) : null;
+    } catch { return null; }
+  };
+  // Only the graph-root parent is considered as a fallback code workspace; this
+  // preserves scratch-directory isolation for arbitrary nested paths.
+  if (basename(resolved) === ".dsh-graph") {
+    const parentRoot = directGitRoot(parent);
+    const directRoot = directGitRoot(resolved);
+    if (parentRoot) candidates.add(parentRoot);
+    if (directRoot) candidates.add(directRoot);
+    // A graph root can intentionally live beside its code repository (for
+    // example D:\repo\.dsh-graph beside D:\repo\biu).  Use
+    // existing task/worktree evidence only when it identifies exactly one
+    // sibling Git root; never choose the first directory returned by fs.
+    for (const evidenceRoot of evidenceGitRoots(resolved)) candidates.add(evidenceRoot);
+  } else {
+    const directRoot = directGitRoot(resolved);
+    if (directRoot) candidates.add(directRoot);
+  }
+  return [...candidates].sort();
+}
+
+function resolveCodeWorkspace(root: string): string | null {
+  const candidates = codeWorkspaceCandidates(root);
+  return candidates.length === 1 ? candidates[0] : null;
 }
 
 export function listWorktrees(root: string, goalId?: string): WorktreeCandidate[] {
@@ -343,6 +485,10 @@ export function prepareAttemptWorktree(
 
   const mainWorktree = resolveCodeWorkspace(root);
   if (!mainWorktree) {
+    const candidates = codeWorkspaceCandidates(root);
+    if (candidates.length > 1) {
+      throw new GraphError(`当前看板对应多个可能的 Git 根（${candidates.join("、")}），请在目标描述或工作区设置中明确 codeRoot 后再创建隔离工作树（拒绝盲选）`);
+    }
     throw new GraphError("当前工作区不是 Git 仓库或 git 不可用，无法创建隔离工作树（拒绝派发）");
   }
 

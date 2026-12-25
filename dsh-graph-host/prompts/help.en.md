@@ -1,4 +1,4 @@
-dsh-graph is a plugin that organizes work into a "goal board". Available graph_* tools (52 total):
+dsh-graph is a plugin that organizes work into a "goal board". Available graph_* tools (56 total):
 
 ## Goal lifecycle
 - graph_create_goal(title[, version][, type]) create a goal (enters backlog; with version, schedule it; type: feature/bug/task/improvement/patch/chore);
@@ -22,6 +22,7 @@ dsh-graph is a plugin that organizes work into a "goal board". Available graph_*
 
 ## Criteria · Cards · Attachments
 - graph_set_criteria(goal, criteria[]) register quality criteria first (criteria precede execution; hard rule);
+- graph_check_criteria(goal[, items][, check_all]) tick criteria you have verified (executor reports completion; items accept prefixes, check_all=true means all verified);
 - graph_add_card(goal, title[, kind][, scope]) create a context card (shared by default; scope="goal" for owned);
 - graph_fill_card(goal, card[, text][, content_ref][, summary]) fill card body (may reference @att/<name> for attachments; content_ref is legacy read-only);
 - graph_review_card(goal, card) review a filled card (filled → reviewed);
@@ -55,6 +56,9 @@ dsh-graph is a plugin that organizes work into a "goal board". Available graph_*
 ## Coordination & Handoff
 - graph_handoff([query][, memory_limit]) session handoff (generates HANDOFF.md: board projection + memory + environment facts);
 - graph_claim_supervisor() new session takes over as supervisor (idempotent, returns full HANDOFF).
+- graph_taskboard([mode]) Natural-language board entry, no manual activation; manage preserves settings, advance executes scheduled tasks, steward enables autonomous iteration.
+- graph_on([workspace]) short command to enable GRAPH Supervisor;
+- graph_enable([workspace]) full command (claim session and enable goal advancement; global stewardship is an explicit, mutually exclusive alternative).
 
 ## Worktree · Status · Settings
 - graph_list_worktrees([goal]) list worktree cleanup candidates (read-only);
@@ -66,11 +70,13 @@ dsh-graph is a plugin that organizes work into a "goal board". Available graph_*
 
 ## Help
 - graph_ap_control(action,
-  [lane, text, goal, dir, version, picks, claims, from, to, id, kind, note, model, reasoning_effort, items,
-  reviewMode, managerPrompt, managerEnabled, managerIntervalMin, managerUpdateGlobals, confirm, workspace, settings, links]) drive the whole board from the main conversation (lane prompts, trash, collab, recommendations, globals, review mode, steward, catalog, links, settings, status);
-- graph_collab_post([text, claims, goal, kind, workspace]) post to the task collab channel and claim resources (conflicts are rejected);
+  [plan, lane, text, goal, dir, version, picks, claims, from, to, reason, id, kind, note, model, reasoning_effort, items,
+  reviewMode, managerPrompt, managerEnabled, managerIntervalMin, managerUpdateGlobals, orchestrationMode, tokenPolicy, confirm, workspace, settings, links, concurrencyLimit, schedulerPaused, team, goals, delivery, instruction_id, name, temporary, laneDescription]) drive the whole board from the main conversation (goal lifecycle, lane prompts, trash stacks, collab, recommendations, globals, review mode, steward, catalog, links, settings, status);
+- graph_collab_post([text, claims, goal, kind, team, workspace]) post to the task collab channel and claim resources (conflicts are rejected);
 - graph_collab_read([limit, workspace]) read collab messages and active resource claims;
-- graph_help() display this help (full 52-tool checklist with parameter reference).
+- graph_help() display this help (full 56-tool checklist with parameter reference).
+
+Use `graph_ap_control(action="plan_apply", plan={requestId,version,goals:[{key,title,description,criteria}],links:[{from,to,kind}]})` for related tasks. Endpoints may use local goal keys; the response maps them to real IDs. Link kind is end, start_to_start, or mid. Dispatch resumes to its previous pause state only after the graph is saved. Reuse requestId for an identical retry; failures retain a pause and diagnostic receipt.
 
 ## Claim supervisor
 **Execute this only when the person in charge explicitly asks you to take over as supervisor**—by default no session may automatically claim:
@@ -79,3 +85,14 @@ dsh-graph is a plugin that organizes work into a "goal board". Available graph_*
 
 The complete supervisor work discipline is in the skill dsh-graph-supervisor; explicitly call it to load.
 Principle: deliverables are evidence; proactively transition cards and report status at key stages; throttle heartbeats for long tasks; ask first when uncertain.
+
+
+
+
+
+
+
+
+
+
+Stopping: graph_ap_control(action="shutdown") stops new dispatch while in-flight goals finish review, integration and verification. action="force_stop" cancels this workspace Graph tasks and descendants. A blocked drain retains its state and diagnostic rather than claiming completion.

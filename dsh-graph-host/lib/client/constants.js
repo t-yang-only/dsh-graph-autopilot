@@ -1,3 +1,19 @@
+    // Short-lived in-memory snapshots make tab remounts immediate; every open still revalidates.
+    const graphPageSnapshots = new Map();
+    function graphPageSnapshot(key, value) {
+      if (arguments.length > 1) {
+        graphPageSnapshots.delete(key); graphPageSnapshots.set(key, { at: Date.now(), value });
+        while (graphPageSnapshots.size > 12) graphPageSnapshots.delete(graphPageSnapshots.keys().next().value);
+        return value;
+      }
+      const entry = graphPageSnapshots.get(key);
+      if (!entry || Date.now() - entry.at > 30000) { graphPageSnapshots.delete(key); return null; }
+      return entry.value;
+    }
+
+    // End page snapshots.
+
+    // i18n-keep(category-a)：文件首行注释为既有中文说明（不新增 i18n 词条）。
     // g-339：记忆单条硬上限（**客户端副本**）。
     // 真源在 core/ops.ts 的 MEMORY_LIMITS；lib/client/*.js 是独立打包的浏览器 bundle，
     // 无法 import core 常量，故此处只能放副本——两边的数值一致性由
@@ -9,7 +25,7 @@
     function memLimit(scope) { return scope === "standing" ? MEMORY_LIMITS.standing : MEMORY_LIMITS.on_demand; }
 
     // g-174：标题栏显示的插件版本（快速通道：硬编码当前包版本，不做版本号自动同步机制）
-    const PLUGIN_VERSION = "0.17.0";
+    const PLUGIN_VERSION = "0.65.188";
 
     // g-230：阶段列定义——label 改为函数式动态翻译（每次渲染时读取当前语言）
     const STAGES = [
@@ -140,6 +156,30 @@
     }
 
     const HOVER_CSS = `
+      .dg-agents-board :is(button, input, select, summary):focus-visible {
+        outline: 2px solid #93bdff;
+        outline-offset: 3px;
+      }
+      .dg-agents-board button:disabled { opacity: .45; cursor: not-allowed; }
+      .dg-agents-card button { min-height: 36px; font-size: 12px !important; padding: 7px 11px !important; border-radius: 8px; }
+      .dg-agents-card:hover { box-shadow: 0 0 0 1px rgba(147,189,255,.2); }
+      .dg-agents-detail summary, .dg-agents-summary > summary { display: list-item; }
+      .dg-agents-board .dg-agents-stats { grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 1fr)); }
+      .dg-agents-board[data-density="compact"] .dg-agents-card { padding: 8px 10px !important; gap: 5px !important; }
+      .dg-agents-board[data-density="compact"] .dg-agents-card button { min-height: 32px; padding: 5px 9px !important; }
+      .dg-agents-composer input:disabled { opacity: .6; }
+      .dg-links-toolbar { max-width: calc(100vw - 24px); }
+      @media (max-width: 600px) {
+        .dg-links-toolbar { margin-left: 0 !important; width: 100%; font-size: 10px !important; gap: 4px !important; }
+        .dg-links-toolbar button { min-height: 30px; padding: 5px 7px !important; }
+      }
+      /* Native conversation navigation: keep labels intact; overflow scrolls as a single row. */
+      [data-conversation-tabs] { flex-wrap: nowrap; overflow-x: auto; min-width: 0; }
+      [data-conversation-tabs] > [role="tab"] { white-space: nowrap; flex-shrink: 0; min-width: max-content; }
+      @media (max-width: 480px) {
+        .dg-agents-board { padding: 12px !important; }
+        .dg-agents-card { padding: 10px !important; }
+      }
       /* g-352：**取代** g-330 那条「头部放开换行」的最小适配 CSS 规则——
          那条单规则已删除。窄宽度适配改为「以看板根容器实测宽度分档」：<480px 工具条整批收进
          下拉容器、单泳道档同界 <480px（阈值与派生见 lib/client/narrow-width.js，观测见 kanban.js
@@ -616,5 +656,6 @@
     `;
 
     const S = {
+    // i18n-keep(category-a)：本对象与后续片段（helpers.js）同一工厂作用域拼接延续，中文注释为既有契约说明（不新增 i18n 词条）。
 
     // Contract alias: "criteria.updated": "更新判据" (runtime value is a locale getter).

@@ -480,7 +480,12 @@ test("g-374 F5 通道：插件不直连模型 API——summarizer 走宿主子�
   const start = host.indexOf("const startSummarizerChild");
   assert.ok(start > 0, "必须存在统一的 summarizer 派发函数（REST 与工具共用）");
   const block = host.slice(start, host.indexOf("\n  const summarizeFallbackWrite", start));
-  assert.match(block, /subagents\.startContinuable/, "必须走宿主子代理机制");
+  assert.match(block, /startScopedGraphChild\(root, subagents,/, "必须走带工作区停止门禁的宿主子代理入口");
+  assert.match(host, /start: startGraphChild,/, "停止门禁必须委托真实宿主兼容入口，不能直连模型");
+  const adapter = readFileSync(new URL('../subagent-start.ts', import.meta.url), 'utf8');
+  assert.match(adapter, /subagents\.startActivation\(/, "新版宿主必须走真实准入");
+  assert.match(adapter, /subagents\.startContinuable\(/, "保留旧宿主准入");
+  assert.doesNotMatch(adapter, /\bfetch\s*\(|apiKey|authorization/i, "适配器不直连模型或处理凭据");
   assert.match(block, /role: "summarizer"|toolFilterForRole\("summarizer"/, "必须绑定 summarizer 角色");
   for (const forbidden of [/fetch\(/, /https?:\/\//, /api[_-]?key/i, /Bearer /, /openai|anthropic|deepseek\.com/i]) {
     assert.doesNotMatch(block, forbidden, `不得在派发函数里直连模型/自带凭据：${forbidden}`);

@@ -84,7 +84,15 @@ PROFILE_MANIFEST="$PROFILE_DIR/package.json"
 RUNTIME_DIR="$VERSION_ROOT"
 RUNTIME_DSH="$RUNTIME_DIR/node_modules/.bin/dsh"
 ALLOW_BUILDS=()
-HOST_LINK="link:$HOST_DIR"
+# 显式保留包名；直接把 `link:/path` 交给 pnpm 会按目录名生成依赖（例如 dist），
+# 导致 DSH profile 把插件当普通依赖而不激活 dsh.bundle。使用 name@link:path
+# 让 Windows/Git Bash 与原生路径都得到稳定的 dsh-graph 依赖键。
+HOST_NATIVE_DIR="$HOST_DIR"
+if command -v cygpath >/dev/null 2>&1; then
+  HOST_NATIVE_DIR=$(cygpath -m "$HOST_DIR")
+fi
+HOST_LINK="link:$HOST_NATIVE_DIR"
+HOST_SPEC="dsh-graph@$HOST_LINK"
 # $1: pnpm project dir; remaining args: packages whose build scripts are allowed.
 write_pnpm_root() {
   local dir=$1 pkg; shift
@@ -130,7 +138,7 @@ install_step() {
 }
 needs_install=1
 profile_ready() {
-  node -e 'const fs=require("fs"),path=require("path"); try { const mf=process.argv[1],host=fs.realpathSync.native(process.argv[2]),m=JSON.parse(fs.readFileSync(mf,"utf8")); const resolved=require.resolve("dsh-graph/package.json",{paths:[path.dirname(mf)]}); const p=JSON.parse(fs.readFileSync(resolved,"utf8")); process.exit(m.dependencies?.["dsh-graph"]!==process.argv[3] || fs.realpathSync.native(resolved)!==host || p.name!=="dsh-graph" || p.dsh?.bundle?.patch===void 0 ? 1 : 0); } catch { process.exit(1); }' "$PROFILE_MANIFEST" "$HOST_DIR/package.json" "$HOST_LINK"
+  node -e 'const fs=require("fs"),path=require("path"); try { const mf=process.argv[1],host=fs.realpathSync.native(process.argv[2]),m=JSON.parse(fs.readFileSync(mf,"utf8")); const resolved=require.resolve("dsh-graph/package.json",{paths:[path.dirname(mf)]}); const p=JSON.parse(fs.readFileSync(resolved,"utf8")); process.exit(m.dependencies?.["dsh-graph"]!==process.argv[3] || fs.realpathSync.native(resolved)!==host || p.name!=="dsh-graph" || p.dsh?.bundle?.patch===void 0 ? 1 : 0); } catch { process.exit(1); }' "$PROFILE_MANIFEST" "$HOST_NATIVE_DIR/package.json" "$HOST_LINK"
 }
 if [ -f "$PROFILE_MANIFEST" ] && profile_ready; then needs_install=0; fi
 if [ "$SKIP_INSTALL" -eq 1 ]; then
@@ -144,12 +152,15 @@ else
   fi
   if [ "$needs_install" -eq 1 ]; then
     printf '==> 安装本地 dsh-graph 插件（每版本 profile）\n'
-    install_step "$PROFILE_DIR" "$VERSION_ROOT/profile-install.log" "$RUNTIME_DSH" plugin --profile web add "$HOST_LINK" \
+    install_step "$PROFILE_DIR" "$VERSION_ROOT/profile-install.log" "$RUNTIME_DSH" plugin --profile web add "$HOST_SPEC" \
       || die "插件安装失败：DSH $VERSION profile web（详见 $VERSION_ROOT/profile-install.log）"
   fi
 fi
 [ -f "$PROFILE_MANIFEST" ] || die "插件 profile manifest 缺失：$PROFILE_MANIFEST"
 profile_ready || die "插件 profile/link/bundle 未就绪：$PROFILE_MANIFEST"
+# 隔离验收使用静态 profile；某些 DSH 版本的模板默认 patchReload=live，
+# 但无 Cordis HMR 服务时会在启动后才失败，掩盖插件本身的加载结果。
+node -e 'const fs=require("fs"),p=process.argv[1]; const m=JSON.parse(fs.readFileSync(p,"utf8")); m.dsh??={}; m.dsh.profile??={}; m.dsh.profile.patchReload="startup"; fs.writeFileSync(p,JSON.stringify(m,null,2)+"\n");' "$PROFILE_MANIFEST"
 EFFECTIVE_CONFIG="$VERSION_ROOT/effective-config.yml"
 if [ "$SKIP_INSTALL" -eq 1 ]; then
   command -v dsh >/dev/null 2>&1 || die '--skip-install 需要 PATH 中已有 dsh 命令'

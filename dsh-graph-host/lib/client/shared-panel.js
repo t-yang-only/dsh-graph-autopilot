@@ -6,19 +6,25 @@
       const [title, setTitle] = React.useState("");
       const [note, setNote] = React.useState(null);
       const [attachGoalInputs, setAttachGoalInputs] = React.useState({});
+      const [busy, setBusy] = React.useState(false);
+      const busyRef = React.useRef(false);
+      const beginMutation = () => { if (busyRef.current) return false; busyRef.current = true; setBusy(true); return true; };
+      const endMutation = () => { busyRef.current = false; setBusy(false); };
       const byId = new Map((goals ?? []).map((g) => [g.id, g]));
 
       const refresh = async () => {
         try {
           const r = await fetch(graphUrl("/api/dsh-graph/shared-cards"));
           const d = await r.json();
+          if (!r.ok || d?.error) throw new Error(d?.error ?? "HTTP " + r.status);
           if (d && Array.isArray(d.cards)) setCards(d.cards);
-        } catch { /* 静默 */ }
+        } catch (e) { setNote(dgT("drag.requestFail") + String(e?.message ?? e)); }
       };
 
       const createCard = async () => {
         const t = title.trim();
         if (!t) { setNote(dgT("shared.titleRequired")); return; }
+        if (!beginMutation()) return;
         try {
           const r = await fetch(graphUrl("/api/dsh-graph/create-shared-card"), {
             method: "POST", headers: { "content-type": "application/json" },
@@ -27,12 +33,13 @@
           const d = await r.json();
           if (d.ok) { setNote(dgT("shared.created") + d.card); setTitle(""); refresh(); onRefresh?.(); }
           else setNote(dgT("shared.createFail") + (d.error || dgT("drag.unknownError")));
-        } catch (e) { setNote(dgT("drag.requestFail") + String(e?.message ?? e)); }
+        } catch (e) { setNote(dgT("drag.requestFail") + String(e?.message ?? e)); } finally { endMutation(); }
       };
 
       const attachToGoal = async (cardId, targetGoalId) => {
         const gid = targetGoalId || (goals && goals[0] && goals[0].id);
         if (!gid) { setNote(dgT("shared.attachGoalRequired")); return; }
+        if (!beginMutation()) return;
         try {
           const r = await fetch(graphUrl("/api/dsh-graph/attach-shared-card"), {
             method: "POST", headers: { "content-type": "application/json" },
@@ -47,10 +54,11 @@
           } else {
             setNote(dgT("shared.attachFail") + (d.error || dgT("drag.unknownError")));
           }
-        } catch (e) { setNote(dgT("drag.requestFail") + String(e?.message ?? e)); }
+        } catch (e) { setNote(dgT("drag.requestFail") + String(e?.message ?? e)); } finally { endMutation(); }
       };
 
       const unreference = async (cardId, gid) => {
+        if (!beginMutation()) return;
         try {
           const r = await fetch(graphUrl("/api/dsh-graph/unreference-shared-card"), {
             method: "POST", headers: { "content-type": "application/json" },
@@ -59,10 +67,11 @@
           const d = await r.json();
           if (d.ok) { setNote(dgT("shared.unreferenced", { goalId: gid })); refresh(); onRefresh?.(); }
           else setNote(dgT("shared.unrefFail") + (d.error || dgT("drag.unknownError")));
-        } catch (e) { setNote(dgT("drag.requestFail") + String(e?.message ?? e)); }
+        } catch (e) { setNote(dgT("drag.requestFail") + String(e?.message ?? e)); } finally { endMutation(); }
       };
 
       const removeCard = async (cardId) => {
+        if (!beginMutation()) return;
         try {
           const r = await fetch(graphUrl("/api/dsh-graph/delete-shared-card"), {
             method: "POST", headers: { "content-type": "application/json" },
@@ -71,7 +80,7 @@
           const d = await r.json();
           if (d.ok) { setNote(dgT("shared.deleted") + cardId); refresh(); onRefresh?.(); }
           else setNote(dgT("shared.deleteFail") + (d.error || dgT("drag.unknownError")));
-        } catch (e) { setNote(dgT("drag.requestFail") + String(e?.message ?? e)); }
+        } catch (e) { setNote(dgT("drag.requestFail") + String(e?.message ?? e)); } finally { endMutation(); }
       };
 
       const backdropGuard = useBackdropClose(onClose);
@@ -185,7 +194,7 @@
               onChange: (e) => setTitle(e.target.value),
               onKeyDown: (e) => { if (e.key === "Enter") createCard(); },
             }),
-            h("button", { style: S.btn, className: "dg-btn", onClick: createCard }, dgT("shared.createBtn"))),
+            h("button", { style: S.btn, className: "dg-btn", disabled: busy, onClick: createCard }, dgT("shared.createBtn"))),
           note ? h("div", { style: { ...S.meta, marginBottom: 6 } }, note) : null,
           (cards.length === 0)
             ? h("div", { style: S.meta }, dgT("shared.noCards"))

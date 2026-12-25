@@ -29,7 +29,7 @@ const CONVERSATION_VIEW_BLOCK = `        ctx.slots.inject("conversation.view", (
             {
               name: "conversation.view",
               id: "dsh-graph-kanban",
-              order: 80,
+              order: 26,
               // g-230：locale-following thunk——resolveSlotLabel 对 function 求值，切语言时重算
               label: () => dgT("board.title"),
             },
@@ -37,7 +37,7 @@ const CONVERSATION_VIEW_BLOCK = `        ctx.slots.inject("conversation.view", (
           ),
         );
         // [v0.29] 问题 2：任务执行板页签 —— 与看板同处 conversation.view 页签行（「对话/轨迹/记忆/
-        // 上下文/任务台/…」那一排），标签「任务执行板」，order=81（紧随看板）。
+        // 上下文/任务台/…」那一排），标签「任务执行板」，order=27（紧随任务台，避开其它插件的80）。
         // 渲染 AgentsBoardView（工厂作用域；内部就是 v0.28 的 AgentsBoard，variant="tab"）：
         // 同一份 10s 轮询数据通道、同一套「↗ 转到对话 / 多选发消息 / LiveStrip 输出」能力；
         // 看板内已**不再内嵌**该行（避免两处重复）。
@@ -47,7 +47,7 @@ const CONVERSATION_VIEW_BLOCK = `        ctx.slots.inject("conversation.view", (
             {
               name: "conversation.view",
               id: AGENTS_TAB_ID,
-              order: 81,
+              order: 27,
               // [v0.29+] locale-following thunk（与看板页签同机制）
               label: () => dgT("agentsTab.title"),
             },
@@ -280,10 +280,10 @@ test("g-352 att-005 取代 g-330 判据5：断点/折叠是同一份共用实现
   // 阈值与分档集中在 narrow-width.js 纯函数模块（测试断言同一实现，不是复制一份常量）
   assert.match(narrow, /const NARROW_TOOLBAR_MAX_WIDTH = 480;/);
   assert.match(narrow, /const NARROW_SINGLE_VERSION_MAX_WIDTH = 480;/);
-  assert.match(src, /const widthTier = boardWidthTier\(boardWidth\);/);
+  assert.match(src, /const widthTier = boardWidthTier\(boardWidth, boardViewportHeight\);/);
   // 窄档判定两侧同口径（不再 `sidebarHost && …`）
   assert.match(src, /const narrowActive = widthTier !== "wide";/);
-  assert.match(src, /const narrowSingleTier = isSingleVersionTier\(boardWidth\);/);
+  assert.match(src, /const narrowSingleTier = isSingleVersionTier\(boardWidth, boardViewportHeight\);/);
   // 头部：style 仍是 S.head **本体**（无额外样式键、无对象拷贝）+ 两个宿主共用的 .dg-head class
   assert.match(src, /h\("div", \{ style: S\.head, className: "dg-head", ref: headRef \}/);
   // 共用布局兜底（换行 + 子项/按钮不压缩不折行），且不得把样式键写成 props 顶层
@@ -382,4 +382,23 @@ test("g-330 判据7：右侧栏注册块只做特性探测，不引入版本号�
   const block = src.slice(start, end);
   assert.match(block, /ctx\.inject\?\.\(\["sidebarRightTabs"\]/);
   assert.doesNotMatch(block, /0\.1\.\d|semver|compareVersion|versionCompare|PLUGIN_VERSION/, "不得按版本号分支");
+});
+
+
+test('task navigation remains adjacent when memory sync and canvas register at order 80',()=>{
+  const l=loadAndApplyClient();const registered=byName(l,'conversation.view').map(r=>r.def);
+  const tabs=[...registered,{id:'memory-sync-hub',order:80},{id:'canvas-hub',order:80}].sort((a,b)=>a.order-b.order);
+  const board=tabs.findIndex(t=>t.id==='dsh-graph-kanban');assert(board>=0);assert.equal(tabs[board+1].id,AGENTS_ID);
+  assert.equal(tabs[board].order,26);assert.equal(tabs[board+1].order,27);
+  const css=readClient('constants');assert.match(css,/\[data-conversation-tabs\] > \[role="tab"\].*white-space: nowrap.*flex-shrink: 0/);
+});
+
+test('任务执行板侧边栏拥有独立视口滚动边界，不依赖宿主 document 滚动',()=>{
+  const src=readClient('kanban');
+  assert.match(src,/data-dsh-agents-board/);
+  assert.match(src,/maxHeight: "calc\(100vh - 104px\)"/);
+  assert.match(src,/overflowY: "auto"/);
+  assert.match(src,/overscrollBehavior: "contain"/);
+  assert.match(src,/scrollbarGutter: "stable"/);
+  assert.match(src,/\.\.\.\(tabMode \? \{/);
 });
