@@ -1,5 +1,9 @@
 # dsh-graph-autopilot
 
+<p align="center">
+  <img src="docs/banner-autopilot.webp" alt="dsh-graph-autopilot —— 把目标看板升级为能被托管自动推进的目标看板" width="100%">
+</p>
+
 **把「目标看板」升级为「能被托管自动推进的目标看板」** —— 在 [dsh-graph](https://github.com/miuzel/dsh-graph) 基础上叠加自动驾驶 / 托管能力的 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 插件 fork。
 
 <p align="center">
@@ -34,7 +38,7 @@ Graph 托管子任务及后代跨工作区共享 API 队列，默认 6 槽，可
 
 ![任务台看板](docs/screenshots/board.png)
 
-*任务台看板：四类泳道（部署 / 交互 / 后端 / 独立目标）＋ 六大阶段列；每行行头有 ▶ 一键自驾（运行中变绿 ■，再点中断）；底部依次是草稿、模板、回收站、归档。*
+*任务台看板：四类泳道（部署 / 交互 / 后端 / 独立目标）＋ 六大阶段列；每行行头有 ▶ 一键自驾（运行中变绿 ■，再点中断）；底部为草稿、模板、回收站与归档行（截图为早期版本，顶部用量/模型区域已脱敏）。*
 
 ![自动驾驶面板](docs/screenshots/autopilot-panel.png)
 
