@@ -157,10 +157,17 @@ test("g-272 att-002: reason 枚举 → i18n 双语映射（zh 逐字保留、en 
 const CLIENT_DIR = join(hostRoot, "lib/client");
 // 从一行代码中剔除注释后的「代码部分」（够用的近似：先去 /* */ 块，再去非 : 后的 // 行注释）。
 function codePart(line: string): string {
-  let s = line.replace(/\/\*[\s\S]*?\*\//g, " ");
+  let s = line.replace(/\r$/, "").replace(/\/\*[\s\S]*?\*\//g, " ");
   s = s.replace(/(^|[^:"'`])\/\/.*$/, "$1");
   return s;
 }
+test("g-272: comment stripping must ignore CRLF comments without hiding CJK code", () => {
+  assert.equal(codePart("// 中文注释\r"), "");
+  assert.equal(codePart("  // 中文注释\r"), "  ");
+  assert.match(codePart('const title = "中文任务"; // 中文注释\r'), /中文任务/);
+  assert.doesNotMatch(codePart('const n = 1; // 中文注释\r'), /中文注释/);
+});
+
 function cjkLines(file: string): { line: number; text: string }[] {
   const lines = readFileSync(file, "utf8").split("\n");
   let inBlock = false;

@@ -49,7 +49,7 @@ function setupHostApp(workspace?: string) {
     },
   };
   const mockCtx = {
-    inject: () => mockCtx,
+    inject: (deps: string[], callback: (ctx: any) => any) => { if (deps.every(name => mockCtx.get(name))) callback(mockCtx); return () => {}; },
     effect: (fn: any) => fn(),
     get: (name: string) => {
       if (name === "webServer") return webServer;
@@ -101,7 +101,7 @@ test("g-212 判据 1：首次 GET /api/dsh-graph 返回 200、完整看板数据
 
     // 1. 首次 GET，无 If-None-Match
     const res1 = fakeResponse();
-    handler({ method: "GET", url: `/api/dsh-graph?workspace=${encodeURIComponent(ws)}`, headers: {} }, res1);
+    await handler({ method: "GET", url: `/api/dsh-graph?workspace=${encodeURIComponent(ws)}`, headers: {} }, res1);
     assert.equal(res1._code, 200);
     assert.ok(res1._body, "首次响应有 body");
     assert.equal(res1._body.backlog.length, 1);
@@ -110,7 +110,7 @@ test("g-212 判据 1：首次 GET /api/dsh-graph 返回 200、完整看板数据
 
     // 2. 携带相同 If-None-Match 请求
     const res2 = fakeResponse();
-    handler(
+    await handler(
       {
         method: "GET",
         url: `/api/dsh-graph?workspace=${encodeURIComponent(ws)}`,
@@ -124,7 +124,7 @@ test("g-212 判据 1：首次 GET /api/dsh-graph 返回 200、完整看板数据
 
     // 3. 携带不匹配的 If-None-Match 请求
     const res3 = fakeResponse();
-    handler(
+    await handler(
       {
         method: "GET",
         url: `/api/dsh-graph?workspace=${encodeURIComponent(ws)}`,
@@ -189,7 +189,7 @@ test("g-212 watcher idle/reopen 保留稳定 ETag，并校验关闭期间的外�
     const routes = setupHostApp(workspace);
     const handler = routes.get("/api/dsh-graph");
     const initial = fakeResponse();
-    handler(
+    await handler(
       {
         method: "GET",
         url: "/api/dsh-graph?workspace=" + encodeURIComponent(workspace),
@@ -202,7 +202,7 @@ test("g-212 watcher idle/reopen 保留稳定 ETag，并校验关闭期间的外�
     assert.ok(httpEtag);
 
     const notModified = fakeResponse();
-    handler(
+    await handler(
       {
         method: "GET",
         url: "/api/dsh-graph?workspace=" + encodeURIComponent(workspace),
@@ -222,7 +222,7 @@ test("g-212 watcher idle/reopen 保留稳定 ETag，并校验关闭期间的外�
       "utf8",
     );
     const changed = fakeResponse();
-    handler(
+    await handler(
       {
         method: "GET",
         url: "/api/dsh-graph?workspace=" + encodeURIComponent(workspace),
@@ -275,7 +275,7 @@ test("g-212 判据 3：REST/Core 写操作完成后主动失效对应缓存，�
     const handler = routes.get("/api/dsh-graph");
 
     const res1 = fakeResponse();
-    handler({ method: "GET", url: `/api/dsh-graph?workspace=${encodeURIComponent(ws)}`, headers: {} }, res1);
+    await handler({ method: "GET", url: `/api/dsh-graph?workspace=${encodeURIComponent(ws)}`, headers: {} }, res1);
     const etag1 = res1._headers["etag"];
 
     // 执行 Core 写操作：renameGoal
@@ -283,7 +283,7 @@ test("g-212 判据 3：REST/Core 写操作完成后主动失效对应缓存，�
 
     // 携带旧 ETag 请求
     const res2 = fakeResponse();
-    handler(
+    await handler(
       {
         method: "GET",
         url: `/api/dsh-graph?workspace=${encodeURIComponent(ws)}`,
@@ -319,7 +319,7 @@ test("g-212 判据 3：REST/Core 写操作完成后主动失效对应缓存，�
     assert.equal(rebuiltAfterOrder.fromCache, false, "order 写后内部缓存必须重建");
     assert.notEqual(rebuiltAfterOrder.etag, cachedBeforeOrder.etag, "order 写后 revision 必须变化");
     const res3 = fakeResponse();
-    handler(
+    await handler(
       {
         method: "GET",
         url: `/api/dsh-graph?workspace=${encodeURIComponent(ws)}`,
@@ -410,3 +410,4 @@ test("g-212 regression：writeHandoff invalidates warmed cache", () => {
     assert.notEqual(next.etag, first.etag);
   } finally { cleanup(); }
 });
+

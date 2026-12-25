@@ -1,5 +1,7 @@
 # dsh-graph
 
+> **dsh-graph-autopilot fork**：当前版本 `0.65.188`（不发布到 npm）。安装、功能与截图请见根目录 [README](https://github.com/t-yang-only/dsh-graph-autopilot#readme)。本文件保留工具速查表与 API 说明，供 Agent 与开发者查阅；上游原版说明见 [miuzel/dsh-graph](https://github.com/miuzel/dsh-graph)。
+
 [中文](#中文) | [English](#english)
 
 <p align="center">
@@ -7,12 +9,9 @@
 </p>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/dsh-graph"><img src="https://img.shields.io/npm/v/dsh-graph?style=flat-square&label=npm&color=cb3837" alt="npm version"></a>
-  <a href="https://www.npmjs.com/package/dsh-graph"><img src="https://img.shields.io/npm/dm/dsh-graph?style=flat-square&label=downloads&color=cb3837" alt="npm downloads"></a>
-  <a href="https://raw.githubusercontent.com/miuzel/dsh-graph/main/dsh-graph-host/package.json"><img src="https://img.shields.io/node/v/dsh-graph?style=flat-square" alt="node engine"></a>
-  <a href="https://awesome-dsh-plugin.com"><img src="https://img.shields.io/badge/awesome--dsh--plugin-listed-2f6feb?style=flat-square" alt="awesome-dsh-plugin listed"></a>
+  <img src="https://img.shields.io/badge/version-0.65.188-2f6feb?style=flat-square" alt="version 0.65.188">
+  <img src="https://img.shields.io/badge/DSH-0.1.5--rc.2%20..%200.2.2--alpha.2-2f6feb?style=flat-square" alt="DSH host range">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="license MIT"></a>
-  <a href="https://raw.githubusercontent.com/miuzel/dsh-graph/main/dsh-graph-host/package.json"><img src="https://img.shields.io/badge/DSH-%3E%3D0.1.5--rc.2%20%3C0.2.1--0-2f6feb?style=flat-square" alt="DSH host range"></a>
 </p>
 
 ---
@@ -25,7 +24,7 @@
 
 本插件采用**一体化单包分发**（npm 包名 `dsh-graph`），同时集成两大核心能力：
 
-- **Host 端**：向 DSH Agent 提供覆盖目标全生命周期的 52 个 `graph_*` 工具，并暴露 `/api/dsh-graph*` REST API（支持看板投影、目标详情查询与写操作）；
+- **Host 端**：向 DSH Agent 提供覆盖目标全生命周期的 56 个 `graph_*` 工具，并暴露 `/api/dsh-graph*` REST API（支持看板投影、目标详情查询与写操作）；
 - **Client 端**：无缝内嵌于 DSH Web 控制台（`conversation.view` 槽位）的浏览器二维泳道看板，提供直观的可视化交互与实时追踪。
 
 数据以本地纯文本与事件流形式存储于工作区的 `.dsh-graph/` 目录，Git 友好、天然支持协同对账与审计追踪。
@@ -34,35 +33,11 @@
 
 ### 安装方式
 
-在 DSH 环境中运行以下命令即可安装：
+本 fork 不发布到 npm。请按根目录 [README](https://github.com/t-yang-only/dsh-graph-autopilot#readme) 的「安装与使用」使用仓库根预构建包 `dsh-graph-fork.tgz`（v0.65.188），或从源码执行 `bash scripts/build.sh` → `cd dist && npm pack` 后，将 tarball 安装到 DSH profile 并重启。若只需上游原版，仍可在 DSH 中安装 npm 包 `dsh-graph`。
 
-```sh
-dsh plugin --profile <profile-name> add dsh-graph
-```
+**当前版本**：`0.65.188`（dsh-graph-autopilot fork）。**环境要求**：Node.js ≥ 22。**宿主兼容范围**：`engines.dsh` 声明 `>=0.1.5-rc.2 <0.2.2-0 || 0.2.2-alpha.2`，已在 Linux / WSL2 与原生 Windows 验证。**已知限制**：macOS 上若工作区路径经显式传入且含符号链接（如位于 `/tmp`、`/var` 之下），会被拒绝并报 `graph root symlink is not allowed`；由 `process.cwd()` 推导的路径不受影响。
 
-**当前版本**：v0.17.0（= npm 上已发布的最新版）。**环境要求**：Node.js ≥ 22（包内预编译 core 运行时）。宿主提供的核心包（`@deepseek-ai/cordis`、`@deepseek-ai/schemastery`、`@deepseek-ai/dsh-settings`）以 `peerDependencies` + `peerDependenciesMeta.optional`（DSH 生态惯例）声明，由 DSH 宿主环境提供，安装不产生 peer 告警；`yaml` 为插件自带运行依赖（声明在 `dependencies` 中），避免产生重复的核心包实例。
-
-**宿主兼容范围**：`engines.dsh` 声明 `>=0.1.5-rc.2 <0.2.1-0`（上界 `-0` 排除 `0.2.1` 的一切预发布与正式版），供 dsh-market 等宿主感知型市场在卡片展示与安装/更新预检中读取。**实测通过的宿主**：`0.1.6-alpha.2` ~ `0.1.7-rc.2`、`0.2.0-rc.1`、`0.2.0-rc.2`（负责人 2026-09-30 真机复验）。该区间顺带覆盖的 `0.1.8` 系**在 npm 上从未发布**（`0.1.7-rc.2` 之后直接跳版到 `0.2.0-rc.1`），故为空集，不构成未实测声明。
-
-**平台状态**：
-
-| 平台 | 本版状态 |
-|------|----------|
-| Linux / WSL2 | ✅ 已实测通过 |
-| 原生 Windows | ✅ **已实测通过**（原生 `win32/x64` / node `v24.13.0`，宿主 `@deepseek-ai/dsh@0.2.0-rc.2`；本版包 T1–T5 **通过 10 / 失败 0 / 告警 0**，Windows `certutil` 复算 sha256 `4e11d772…` 与产出侧逐字节一致） |
-| macOS | ⚠️ **未验证**（最近真机结论见 [v0.16.0 清单](https://github.com/miuzel/dsh-graph/blob/main/docs/release-checklist-v0.16.0.md)） |
-
-三平台使用同一安装包。**已知限制**：macOS 上若工作区路径**经显式传入且含符号链接**（如位于 `/tmp`、`/var` 之下），会被拒绝并报 `graph root symlink is not allowed`；由 `process.cwd()` 推导的路径不受影响。
-
-**最新亮点（v0.17.0）**
-
-- **支持 DSH 0.2.0 系宿主**：宿主兼容范围放宽为 `>=0.1.5-rc.2 <0.2.1-0`，并在隔离实例上实测 `0.2.0-rc.1` / `0.2.0-rc.2`。
-- **目标完成摘要**：目标弹窗新增只读「完成摘要」页签，子代理每次执行的输出自动落盘（零额外 token），也支持一键更新为 LLM 详情级摘要。
-- **窄档搜索按版本/分区分组**：窄档（<480px）搜索命中在聚合泳道内按版本/分区加组头与计数，仍保持单列纵向、零横向溢出。
-- **隔离实例与看板数据互不污染**：修正「仓库内子目录被误判为 linked worktree」，隔离实例、门禁与测试不再写真实看板数据；并修复 pnpm 12 下无法从零新建隔离实例。
-- **文档面机器守卫**：工具表六面一致性、工具计数、记忆上限取值与 CHANGELOG 版本节结构由测试钉住（改坏即红）。
-
-完整变更史见 [CHANGELOG](https://github.com/miuzel/dsh-graph/blob/main/CHANGELOG.md)；逐版本门禁结论见 [v0.17.0 清单](https://github.com/miuzel/dsh-graph/blob/main/docs/release-checklist-v0.17.0.md)，平台门禁运行手册见 [platform-gate.md](https://github.com/miuzel/dsh-graph/blob/main/docs/platform-gate.md)。已发布版本支持通过 npm 与 dsh-market 生态分发。
+本 fork 的自动驾驶 / 托管能力（常驻分组、自动驾驶行、全局托管、推荐线、执行板、任务连线门禁、回收站与归档、模板行、协作频道、重启恢复等）详见根目录 [README](https://github.com/t-yang-only/dsh-graph-autopilot#readme)。
 
 ---
 
@@ -85,7 +60,7 @@ dsh plugin --profile <profile-name> add dsh-graph
 
 ### Agent 工具速查表
 
-dsh-graph 为 Agent 提供了完善的工具链（共 52 个 `graph_*` 工具），按功能划分为以下分类：
+dsh-graph 为 Agent 提供了完善的工具链（共 56 个 `graph_*` 工具），按功能划分为以下分类：
 
 | 分类 | 工具名称 | 核心说明 |
 |------|----------|----------|
@@ -104,6 +79,7 @@ dsh-graph 为 Agent 提供了完善的工具链（共 52 个 `graph_*` 工具）
 | | `graph_clean_worktree` | 清理已验证的 worktree（用户确认后执行） |
 | | `graph_list_worktrees` | 查询 Git worktree 清理候选（只读，不自动删除） |
 | **质量判据** | `graph_set_criteria` | 登记目标验收判据（严格在执行前设定） |
+| | `graph_check_criteria` | 勾选已核验通过的判据（执行子代理申报完成度；items 传前缀即可） |
 | **上下文卡片** | `graph_add_card` | 创建上下文卡片占位（text / file / image / data） |
 | | `graph_bind_collect_card` | 绑定收集子代理，卡片状态转为 collecting |
 | | `graph_fill_card` | 填充卡片内容并生成看板简要摘要 |
@@ -135,10 +111,13 @@ dsh-graph 为 Agent 提供了完善的工具链（共 52 个 `graph_*` 工具）
 | | `graph_refresh_results` | 重写 `results.md`：零 LLM 兜底拼装，或采用专用摘要子代理/人工产出的 `content`（旧版自动归档；支持批量 goals[]） |
 | | `graph_handoff` | 生成跨会话交接文档 `HANDOFF.md` |
 | | `graph_claim_supervisor` | 新会话接管 Supervisor 并更新会话元数据 |
+| | `graph_enable` | 一键启用 GRAPH 主管模式并打开自动编排 |
+| | `graph_taskboard` | 口述安排任务入口；默认只管理，推进和全局托管显式选择 |
+| | `graph_on` | 快捷启用 GRAPH 主管（等价于 graph_enable） |
 | **自驾 / 协作 / 全控** | `graph_ap_control` | 主对话控制看板一切（19 个 action：泳道提示词/回收站/协作/推荐/全局/评审/管理员/目录/状态） |
 | | `graph_collab_post` | 在任务协作频道发消息并声明资源（冲突会被拒绝） |
 | | `graph_collab_read` | 读取协作频道消息与当前资源占用 |
-| | `graph_help` | 输出插件功能说明与 52 个工具速查清单 |
+| | `graph_help` | 输出插件功能说明与 56 个工具速查清单 |
 | **数据与校验** | `graph_validate` | 执行全量不变式检查（状态、依赖环、卡片引用） |
 | | `graph_rebuild` | 从事件流完全重建目标状态并与元数据对账 |
 
@@ -192,7 +171,7 @@ dsh-graph 为 Agent 提供了完善的工具链（共 52 个 `graph_*` 工具）
 
 Distributed as a **single unified package** (npm package name: `dsh-graph`), it provides both halves out-of-the-box:
 
-- **Host Side**: Exposes 52 `graph_*` tools to DSH Agents covering the entire goal lifecycle, along with `/api/dsh-graph*` REST endpoints for board projections, goal details, and mutations;
+- **Host Side**: Exposes 56 `graph_*` tools to DSH Agents covering the entire goal lifecycle, along with `/api/dsh-graph*` REST endpoints for board projections, goal details, and mutations;
 - **Client Side**: A browser 2D swimlane kanban board integrated into DSH Web (the `conversation.view` slot) for intuitive visualization and real-time tracking.
 
 All data is stored locally as human-readable files and an append-only event log under `.dsh-graph/`, making it Git-friendly, easily auditable, and collaborative.
@@ -271,6 +250,7 @@ dsh-graph equips Agents with a comprehensive set of `graph_*` tools (49 in total
 | | `graph_clean_worktree` | Clean up a verified worktree (requires user confirmation) |
 | | `graph_list_worktrees` | Query Git worktree cleanup candidates (read-only, no auto-delete) |
 | **Quality Criteria** | `graph_set_criteria` | Define quality criteria (required prior to execution) |
+| | `graph_check_criteria` | Tick verified criteria (executor reports completion; items accept prefixes) |
 | **Context Cards** | `graph_add_card` | Create a context card placeholder (text / file / image / data) |
 | | `graph_bind_collect_card` | Bind collection subagent; marks card status as collecting |
 | | `graph_fill_card` | Populate card content with a concise board summary |
@@ -302,10 +282,13 @@ dsh-graph equips Agents with a comprehensive set of `graph_*` tools (49 in total
 | | `graph_refresh_results` | Regenerate `results.md`: zero-LLM fallback assembly, or a caller-supplied `content` body from the dedicated summarizer subagent / a human (previous version archived; supports a goals[] batch) |
 | | `graph_handoff` | Export cross-session handover document (`HANDOFF.md`) |
 | | `graph_claim_supervisor` | Claim supervisor role in new session & update metadata |
+| | `graph_enable` | Enable GRAPH Supervisor mode and automatic orchestration in one command |
+| | `graph_taskboard` | Natural-language task board entry; manage preserves settings, advance/steward explicitly enable execution |
+| | `graph_on` | Short alias for graph_enable |
 | **Autopilot / Collab / Control** | `graph_ap_control` | Drive the whole board from the main conversation (lane prompts, trash, collab, recommendations, globals, review mode, steward, catalog, links, settings, status) |
 | | `graph_collab_post` | Post to the task collaboration channel and claim resources (conflicting claims are rejected) |
 | | `graph_collab_read` | Read collaboration messages and active resource claims |
-| | `graph_help` | Display usage instructions and the 52-tool checklist |
+| | `graph_help` | Display usage instructions and the 56-tool checklist |
 | **Validation** | `graph_validate` | Validate full invariants (states, cycles, card refs) |
 | | `graph_rebuild` | Rebuild goal state from `events.jsonl` and reconcile |
 
@@ -354,3 +337,4 @@ All data resides in `.dsh-graph/` within your workspace:
 ## License
 
 [MIT](LICENSE)
+

@@ -1,8 +1,8 @@
-# g352-conv-signature —— 会话内看板页签元素签名冻结基线（v0.17.0 开发线重新冻结：g-367 给窄档搜索聚合泳道加分区组头，250px 非搜索页签的渲染契约逐字未变 ⇒ content-sha 未变，仅 source-sha256 头随 kanban.js 变更；本次为 PLUGIN_VERSION 0.17.0-alpha→0.17.0 版本串刷新，正文与 content-sha256 同样逐字节未变）
-# source-commit: 008afbbd0a9666743978f2146cd7f7bcd58de981
-# source-sha256: 850674218d94f13cdc12dd45086630bcebf1155a56b96497fd1878897cf3e9dc
+# g352-conv-signature —— 会话内看板页签元素签名冻结基线（v0.17.0 开发线重新冻结：g-367 给窄档搜索聚合泳道加分区组头，250px 非搜索页签的渲染契约逐字未变 ⇒ content-sha 未变，仅 source-sha256 头随 kanban.js 变更；v0.55 再次重冻结：看板卡片拖入的落点由回收站行改为「📥 归档」行——只动注释与挂载点归属，渲染正文与 content-sha256 仍逐字节未变）
+# source-commit: 5efcf5508cba9fc323aa80727ec013920911a43b
+# source-sha256: 83c9d9b9b04e20ed73ed823d4b661192f162d827d3add9d4484c627d9ee302b2
 # source-files: kanban,constants,narrow-width,helpers   # 源 hash 覆盖的模块（决定头部/泳道渲染）
-# content-sha256: 01c9808848804894298c9f6584807248b8d05682daa63ccbf2457d06ac83c334
+# content-sha256: ae2b812f692db47b20d0c79abe5022afc51bc30351e853a97ec25a17fe38aaf1
 # board-width: 250
 div key=kanban-0 class=dg-kanban-root style=color=inherit;fontSize=13;minWidth=0;overflowX=auto;padding=12;position=relative;zIndex=1 flags=-
   style key=- class=- style=- flags=-
@@ -65,5 +65,6 @@ div key=kanban-0 class=dg-kanban-root style=color=inherit;fontSize=13;minWidth=0
         div key=v-v1-blocked class= style=background=rgba(0,0,0,.03);borderTop=1px solid rgba(128,128,128,.35);minHeight=40;padding=4;verticalAlign=top flags=-
     TemplateLane key=tpl-lane class=- style=- flags=-
     TrashLane key=trash-lane class=- style=- flags=-
+    ArchiveLane key=archive-lane class=- style=- flags=-
   AutopilotPanel key=- class=- style=- flags=-
   LinksLayer key=links-layer class=- style=- flags=-

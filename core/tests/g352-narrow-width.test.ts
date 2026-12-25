@@ -145,16 +145,16 @@ test("g-352 判据1：断点真源为看板根容器实测宽度（ResizeObserve
   assert.match(src, /const w = typeof el\.clientWidth === "number" && el\.clientWidth > 0/);
   assert.match(src, /const ro = new ResizeObserver\(measure\);/);
   assert.match(src, /ro\.observe\(el\);/);
-  assert.match(src, /return \(\) => ro\.disconnect\(\);/);
+  assert.match(src, /return \(\) => \{ ro\.disconnect\(\); stopResize\(\); \};/);
   // 无 ResizeObserver 的宿主（旧 runner / vm）不抛错，退回首次测量值
-  assert.match(src, /if \(typeof ResizeObserver === "undefined"\) return undefined;/);
+  assert.match(src, /if \(typeof ResizeObserver === "undefined"\) return stopResize;/);
   // 绝不按 window 宽度或媒体查询分档
   assert.doesNotMatch(src, /window\.innerWidth|window\.outerWidth|matchMedia/);
   // 分档走纯函数模块（阈值唯一真源），不是散落的数字字面量
-  assert.match(src, /const widthTier = boardWidthTier\(boardWidth\);/);
+  assert.match(src, /const widthTier = boardWidthTier\(boardWidth, boardViewportHeight\);/);
   // att-005：断点/折叠是**两侧共用实现**——不再有 host 门控（会话页看板页签同口径）
   assert.match(src, /const narrowActive = widthTier !== "wide";/);
-  assert.match(src, /const narrowSingleTier = isSingleVersionTier\(boardWidth\);/);
+  assert.match(src, /const narrowSingleTier = isSingleVersionTier\(boardWidth, boardViewportHeight\);/);
   assert.doesNotMatch(src, /sidebarHost/);
   const narrow = readClient("narrow-width");
   assert.doesNotMatch(narrow, /\bdocument\.|\bwindow\./, "断点派生是纯函数，不触碰 DOM/window");
@@ -270,15 +270,15 @@ test("g-352 判据3：单版本模式下只渲染选中版本一个泳道，阶�
   assert.match(src, /const singleColumnMode = !!\(singleLaneMode \|\| searchLaneActive\);/);
   // 其他泳道（其余 active 版本、standalone、backlog、released）在该档一律不渲染
   // （断言强度不变：逐字钉住表达式；闸门由 singleLaneMode 扩为 singleColumnMode ⇒ 搜索档同样成立）
-  // [v0.34] 问题 8（前半）：常规版本泳道的渲染批次改为 `groupLaneVersions.concat(normalLaneVersions)`
-  //（常驻分组在前、普通版本在后；两批由 isDefaultGroup 切分），闸门表达式 `singleColumnMode ? [] : …`
+  // [v0.34] 问题 8（前半）：常规版本泳道的渲染批次改为 `normalLaneVersions.concat(groupLaneVersions)`
+  //（普通版本在前、常驻分组在后；两批由 isDefaultGroup 切分），闸门表达式 `singleColumnMode ? [] : …`
   // 仍是逐字钉住 —— **判别力不降反升**：旧断言只有 1 条（闸门存在），新断言共 4 条：
   //  ① 单列档下该批次**仍必须为空**（常规泳道不渲染）；② 非单列档下批次来源**恰好**是这两批的拼接；
   //  ③ 两批分别由 isDefaultGroup(slug) 的正/负向过滤切分（复用工厂作用域既有判据、无第二套名单）；
   //  ④ for 循环消费的正是该批次（不存在绕过批次的第二处 active 遍历）。
   assert.match(src, /const groupLaneVersions = active\.filter\(\(v\) => isDefaultGroup\(v\.slug\)\);/);
   assert.match(src, /const normalLaneVersions = active\.filter\(\(v\) => !isDefaultGroup\(v\.slug\)\);/);
-  assert.match(src, /const laneOrderedActive = singleColumnMode \? \[\] : groupLaneVersions\.concat\(normalLaneVersions\);/);
+  assert.match(src, /const laneOrderedActive = singleColumnMode \? \[\] : normalLaneVersions\.concat\(groupLaneVersions\);/);
   // ④ 泳道遍历**唯一**且消费的正是该批次；旧式「直接遍历 active」的写法已不存在
   //（注意：全文件仍有另一处 `for (const v of active)` 用于「目标归属哪个版本」的查找，
   //  那不是泳道渲染循环 —— 故这里钉住的是 laneOrderedActive 的遍历唯一性 + 旧写法彻底消失）。
@@ -578,7 +578,9 @@ function readBuildParts(): { parts: string[]; script: string } {
 function buildBundleToTemp(): string {
   const out = mkdtempSync(join(tmpdir(), "dsh-g352-bundle-"));
   try {
-    execFileSync("bash", [join(import.meta.dirname, "../../scripts/build-client.sh")], {
+    const bash = process.platform === "win32" ? "C:/Program Files/Git/bin/bash.exe" : "bash";
+    const scriptPath = join(import.meta.dirname, "../../scripts/build-client.sh").replaceAll("\\", "/");
+    execFileSync(bash, [scriptPath], {
       cwd: join(import.meta.dirname, "../.."),
       env: { ...process.env, DIST_DIR: out },
       stdio: "pipe",
@@ -619,7 +621,7 @@ test("g-352 C2-m5：build-client PARTS 覆盖 lib/client 全部模块，且 bund
   assert.deepEqual(undefinedCalled, [], "bundle 内被调用却无定义的本地函数（构建接线漏模块的典型症状）");
   // 反证：守卫真的看得见定义（boardWidthTier 由 narrow-width 模块提供）
   assert.ok(defined.has("boardWidthTier"), "bundle 内必须有 boardWidthTier 的定义（narrow-width 模块已接线）");
-  assert.match(bundle, /boardWidthTier\(boardWidth\)/, "bundle 内确实调用 boardWidthTier");
+  assert.match(bundle, /boardWidthTier\(boardWidth, boardViewportHeight\)/, "bundle 内确实调用 boardWidthTier");
 });
 
 // ============================================================================
@@ -2114,7 +2116,7 @@ test("g-352 att-005：会话内看板页签签名 == 冻结 fixture，且 fixtur
       assert.fail("拒绝覆盖冻结基线：需 G352_SIG_ACK=1 显式确认（或 G352_SIG_DUMP=<其他路径> 只导出做 diff）");
     }
     const head = [
-      "# g352-conv-signature —— 会话内看板页签元素签名冻结基线（v0.17.0 开发线重新冻结：g-367 给窄档搜索聚合泳道加分区组头，250px 非搜索页签的渲染契约逐字未变 ⇒ content-sha 未变，仅 source-sha256 头随 kanban.js 变更；本次为 PLUGIN_VERSION 0.17.0-alpha→0.17.0 版本串刷新，正文与 content-sha256 同样逐字节未变）",
+      "# g352-conv-signature —— 会话内看板页签元素签名冻结基线（v0.17.0 开发线重新冻结：g-367 给窄档搜索聚合泳道加分区组头，250px 非搜索页签的渲染契约逐字未变 ⇒ content-sha 未变，仅 source-sha256 头随 kanban.js 变更；v0.55 再次重冻结：看板卡片拖入的落点由回收站行改为「📥 归档」行——只动注释与挂载点归属，渲染正文与 content-sha256 仍逐字节未变）",
       `# source-commit: ${execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoRoot(), encoding: "utf8" }).trim()}`,
       `# source-sha256: ${sourceFingerprint()}`,
       `# source-files: ${SIG_SOURCE_FILES.join(",")}   # 源 hash 覆盖的模块（决定头部/泳道渲染）`,

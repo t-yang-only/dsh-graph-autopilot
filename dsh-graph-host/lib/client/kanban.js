@@ -156,7 +156,13 @@
       const requestSeqRef = React.useRef(0);
       boardIdentityRef.current = boardIdentity;
       const graphUrlForActive = (path, extraParams = {}) => activeWs ? graphUrl(path, extraParams, activeWs) : null;
-      React.useEffect(() => { setState({ loading: true, data: null, error: null }); setOrderMap({}); }, [props?.sessionId, activeWs]);
+      React.useEffect(() => {
+        setState({ loading: true, data: null, error: null }); setOrderMap({});
+        setModalGoal(null); setDrawerCard(null); setShowSettings(false); setShowSharedPanel(false);
+        setShowCreateGoal(false); setShowCreateVersion(false); setShowCreateGroup(false);
+        setRenameVersionTarget(null); setDeleteVersionTarget(null); setVersionDetailTarget(null);
+        setShowMemoryModal(false); setDrag(null);
+      }, [props?.sessionId, activeWs]);
       const [hiddenVersionSlugs, setHiddenVersionSlugs] = useHiddenVersionSlugs(activeWs);
       // g-134: 版本泳道管理状态
       const [showCreateVersion, setShowCreateVersion] = React.useState(false);
@@ -264,6 +270,7 @@
       // 又不触发 effect ⇒ 必须在依赖里带上「已挂载」与 kanbanRenderKey（换节点），否则观测会在
       // 根节点还不存在时挂上并永久失效（真机 3082 实测踩到）。
       const [boardWidth, setBoardWidth] = React.useState(Infinity);
+      const [boardViewportHeight, setBoardViewportHeight] = React.useState(null);
       // g-352：窄宽度弹层（工具条折叠容器）开关
       const [showHeadOverflow, setShowHeadOverflow] = React.useState(false);
       // g-352：单版本模式选中的版本 slug。
@@ -779,7 +786,7 @@
         };
         const retryLoad = () => { refreshFlowDone = true; load(); };
         const dimension = String(props?.sessionId ?? "") + "::" + String(activeWs ?? "") + "::" + (showArchived ? "1" : "0");
-        const retained = boardDataRef.current.get(dimension);
+        const retained = boardDataRef.current.get(dimension) ?? graphPageSnapshot("board:" + dimension);
         if (retained) setState({ loading: false, data: retained, error: null });
         else setState({ loading: true, data: null, error: null });
         const params = "?lazy=1" + (showArchived ? "&includeArchived=1" : "");
@@ -835,6 +842,7 @@
             if (etag) currentEtagRef.current.set(dimension, etag);
             else currentEtagRef.current.delete(dimension);
             boardDataRef.current.set(dimension, data);
+            graphPageSnapshot("board:" + dimension, data);
             setState({ loading: false, data }); loadOrder(); applyUpdateEmphasis(data); applyForceReplay(data);
             signalRefreshFlowDone();
             if (Array.isArray(data?.versions)) {
@@ -1098,18 +1106,27 @@
             : (el.getBoundingClientRect?.().width ?? Infinity);
           // 亚像素抖动不触发重渲染，避免 ResizeObserver 与 React 更新互相抖死。
           setBoardWidth((prev) => (Math.abs(prev - w) < 1 ? prev : w));
+          const top = el.getBoundingClientRect?.().top;
+          const viewportHeight = typeof document !== "undefined" ? document.documentElement?.clientHeight : null;
+          const available = Number.isFinite(top) && viewportHeight > 0 ? Math.max(0, viewportHeight - Math.max(0, top)) : null;
+          setBoardViewportHeight((prev) => prev === available ? prev : available);
         };
         measure();
-        if (typeof ResizeObserver === "undefined") return undefined;
+        // Height-only changes (rotation, split view, virtual keyboard) also
+        // need a new projection even if ResizeObserver reports the same width.
+        const onResize = () => measure();
+        if (typeof window !== "undefined") window.addEventListener("resize", onResize);
+        const stopResize = () => { if (typeof window !== "undefined") window.removeEventListener("resize", onResize); };
+        if (typeof ResizeObserver === "undefined") return stopResize;
         const ro = new ResizeObserver(measure);
         ro.observe(el);
-        return () => ro.disconnect();
+        return () => { ro.disconnect(); stopResize(); };
       }, [activeWs, boardMounted, kanbanRenderKey]);
       // 断点分档（阈值与派生集中在 narrow-width.js 纯函数模块，便于断言同一实现）
-      const widthTier = boardWidthTier(boardWidth);
+      const widthTier = boardWidthTier(boardWidth, boardViewportHeight);
       // 两侧完全一致（att-005）：窄档判定不再有 host 门控——会话页看板页签同样是窄档。
       const narrowActive = widthTier !== "wide";
-      const narrowSingleTier = isSingleVersionTier(boardWidth);
+      const narrowSingleTier = isSingleVersionTier(boardWidth, boardViewportHeight);
       // g-352 att-005：「装不下就把**六项工具条**（刷新/标签筛选/记忆/项目知识库/⚙/已归档）
       // 收进「⋯ 工具」弹层」的**实测**判定——断点档（<480）之外，头部自然宽度超过可用宽度时
       // 同样折叠，否则 S.head 单行 flex 会把按钮压成逐字竖排（负责人 1585px 截图；
@@ -1734,7 +1751,7 @@
               },
               onDrop: (e) => {
                 // [autopilot-fork] 推荐/模板卡落到折叠泳道 = 建目标（版本 slug / standalone / 草稿）
-                if (apDragPick != null) { e.preventDefault(); apAdoptIntoLane(version || (key === "standalone" ? "standalone" : null)); return; }
+                if (apDragPick != null) { e.preventDefault(); apAdoptIntoLane(version || (key === "standalone" ? "standalone" : null), activeWs); return; }
                 if (!canDropHere) return;
                 e.preventDefault();
                 if (!dropCommitted.current) {
@@ -1822,7 +1839,7 @@
               },
               onDrop: (e) => {
                 // [autopilot-fork] 推荐/模板卡落到折叠列 = 建目标（版本 slug；独立目标传 "standalone"；其余 null=草稿）
-                if (apDragPick != null) { e.preventDefault(); apAdoptIntoLane(version || (key === "standalone" ? "standalone" : null)); return; }
+                if (apDragPick != null) { e.preventDefault(); apAdoptIntoLane(version || (key === "standalone" ? "standalone" : null), activeWs); return; }
                 if (!anyDrag) return;
                 e.preventDefault();
                 if (!e.target.closest?.(".dg-card")) {
@@ -1872,7 +1889,7 @@
               },
               onDrop: (e) => {
                 // [autopilot-fork] 推荐/模板卡落到折叠交付列 = 建目标
-                if (apDragPick != null) { e.preventDefault(); apAdoptIntoLane(version || (key === "standalone" ? "standalone" : null)); return; }
+                if (apDragPick != null) { e.preventDefault(); apAdoptIntoLane(version || (key === "standalone" ? "standalone" : null), activeWs); return; }
                 if (!anyDrag) return;
                 e.preventDefault();
                 if (!e.target.closest?.(".dg-card")) {
@@ -1900,7 +1917,7 @@
             },
             onDrop: (e) => {
               // [autopilot-fork] 推荐/模板卡落到泳道 = 建目标（版本 slug；独立目标传 "standalone"；其余 null=草稿）
-              if (apDragPick != null) { e.preventDefault(); apAdoptIntoLane(version || (key === "standalone" ? "standalone" : null)); return; }
+              if (apDragPick != null) { e.preventDefault(); apAdoptIntoLane(version || (key === "standalone" ? "standalone" : null), activeWs); return; }
               if (!anyDrag) return;
               e.preventDefault();
               if (!e.target.closest?.(".dg-card")) {
@@ -2119,7 +2136,7 @@
               },
               onDrop: (e) => {
                 // [autopilot-fork] 推荐/模板卡落到草稿行 = 建草稿目标（version=null）
-                if (apDragPick != null) { e.preventDefault(); apAdoptIntoLane(null); return; }
+                if (apDragPick != null) { e.preventDefault(); apAdoptIntoLane(null, activeWs); return; }
                 if (!canDropHere) return;
                 e.preventDefault();
                 if (!dropCommitted.current) {
@@ -2184,7 +2201,7 @@
           },
           onDrop: (e) => {
             // [autopilot-fork] 推荐/模板卡落到草稿行 = 建草稿目标（version=null）
-            if (apDragPick != null) { e.preventDefault(); apAdoptIntoLane(null); return; }
+            if (apDragPick != null) { e.preventDefault(); apAdoptIntoLane(null, activeWs); return; }
             if (!drag) return;
             e.preventDefault();
             if (!e.target?.closest?.(".dg-card")) {
@@ -2414,23 +2431,13 @@
         rows.push(...lane(`🏷️ ${singleVersion.name}`, singleVersion.goals, "v-" + singleVersion.slug, singleVersion.slug, 0, false, true));
       }
       let laneIndex = 0;
-      // [v0.34] 问题 8（前半）：**显示层稳定分组**——常驻功能分组（部署 / 交互 / 后端）的泳道
-      // 永远排在普通版本泳道**之上**，普通版本泳道之间保持载荷给的原顺序（版本号倒序）。
-      // 背景与判据：后端 boardProjection 用 readdirSync(vdir).sort(compareVersions)，而
-      // compareVersions 的 GROUP_ORDER 前缀判定已把 deploy-test/interaction/backend 固化在最前
-      //（2026-10-01 实测 GET /api/dsh-graph 返回顺序 = 部署→交互→后端→第一版 ⇒ **后端排序正确**）。
-      // 但显示层此前**直接按载荷顺序推入**（`for (const v of active)`）：一旦后端排序因平台
-      // 目录枚举差异（readdirSync 在 UTF-16 序下 'V' < 'b' < 'd' < 'i' 会把 V0.1 排到最前）/
-      // 本地 dist 未重建而回退，用户就会看到「第一版」压在「部署/交互/后端」上面。
-      // 本处只做**只读的渲染批次重排**：不新增状态真源、不改载荷、不动后端。
-      // 判据复用工厂作用域既有的 isDefaultGroup(slug)（AP_DEFAULT_GROUP_SLUGS），不新增第二套名单。
-      // 稳定性：两批内部各自保序（Array.filter 保序）⇒ 后端顺序正确时显示结果与之一致；
-      // 后端回退时仍保证「分组在上、普通版本按版本号倒序在下」。
+      // 显示层稳定分组：版本在上、常驻功能在下；两批内部保留原顺序。
+      // 仅重排渲染批次，不修改任务归属和服务端数据。
       const groupLaneVersions = active.filter((v) => isDefaultGroup(v.slug));
       const normalLaneVersions = active.filter((v) => !isDefaultGroup(v.slug));
       // g-366：搜索聚合泳道激活时同样不渲染任何常规泳道（singleColumnMode = 单泳道档 ∪ 搜索档）
-      // [v0.34] 渲染序 = 常驻分组批 ++ 普通版本批（两批拼接后仍走同一个 lane() 渲染路径，不复制第二套）。
-      const laneOrderedActive = singleColumnMode ? [] : groupLaneVersions.concat(normalLaneVersions);
+      // [v0.34] 渲染序 = 普通版本批 ++ 常驻分组批（两批拼接后仍走同一个 lane() 渲染路径，不复制第二套）。
+      const laneOrderedActive = singleColumnMode ? [] : normalLaneVersions.concat(groupLaneVersions);
       for (const v of laneOrderedActive) {
         rows.push(...lane(`🏷️ ${v.name}`, v.goals, "v-" + v.slug, v.slug, laneIndex));
         laneIndex++;
@@ -2487,7 +2494,7 @@
           setDrag(null);
           fetch(graphUrlForActive("/api/dsh-graph-autopilot/template-from-goal"), {
             method: "POST", headers: { "content-type": "application/json" },
-            body: JSON.stringify({ goal: goalId }),
+            body: JSON.stringify({ goal: goalId, scope: "global" }),
           })
             .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
             .then(({ ok, d }) => {
@@ -2502,10 +2509,15 @@
       }));
       rows.push(h(TrashLane, {
         key: "trash-lane", workspace: activeWs, fullWidth: singleColumnMode,
-        // [v0.18] 承接看板卡片拖入 = 移入回收站
+        // Board goal drops enter the recycle bin; TrashLane owns its contents.
         anyDrag: drag != null,
         dragGoalId: drag?.goalId ?? null,
-        onDropCard: (id) => { setDrag(null); apArchiveGoal(id); },
+        onDropCard: (id) => { setDrag(null); apArchiveGoal(id, "trash", activeWs); },
+      }));
+      rows.push(h(ArchiveLane, {
+        key: "archive-lane", workspace: activeWs, fullWidth: singleColumnMode,
+        anyDrag: drag != null, dragGoalId: drag?.goalId ?? null,
+        onDropCard: (id) => { setDrag(null); apArchiveGoal(id, "archive", activeWs); },
       }));
 
       // g-352：单版本模式不渲染 released 折叠区（判据 3：DOM 中仅存在选中版本一个泳道）。
@@ -3203,6 +3215,7 @@
               // 丢失内部 state/滚动/焦点；加 key 后 React 按 key 复用同一 fiber。
               key: "dg-goal-modal",
               id: modalGoal,
+              workspace: activeWs,
               title: modalGoalData?.title,
               onClose: () => { forceReplayRef.current = { goalId: modalGoal, openTs: modalGoalOpenTsRef.current }; modalGoalOpenTsRef.current = null; modalGoalRef.current = null; setModalGoal(null); load(); },
               onPmStarted: setPolishGoal,
@@ -3933,7 +3946,7 @@
         // [autopilot-fork] 自动驾驶面板（看板底部）：推荐卡片（可拖进泳道）+ 全局目标/提示词 + 行执行 ▶ + 归档
         h(AutopilotPanel, { workspace: activeWs }),
         // [v0.22] 任务连线画布（fixed 覆盖层：连线/橡皮擦 + 三种连接类型）
-        h(LinksLayer, { key: "links-layer", workspace: activeWs }),
+        h(LinksLayer, { key: "links-layer", workspace: activeWs, onFocusGoal: (id) => { setSearchQuery(id); executeSearch(id, false); } }),
       );
     }
 
@@ -4153,26 +4166,84 @@
       const [pendingSends, setPendingSends] = React.useState([]); // [{childId, parentId, goal, text}]
       const [receipts, setReceipts] = React.useState([]); // [{childId, ok, text}]
       const [outputOpen, setOutputOpen] = React.useState(() => new Set()); // 「输出」展开的卡
-      const aliveRef = React.useRef(true);
+      const [query, setQuery] = React.useState("");
+      const [liveFilter, setLiveFilter] = React.useState("all");
+      const [sortBy, setSortBy] = React.useState("status");
+      const [density, setDensity] = React.useState("comfortable");
+      const [selectedOnly, setSelectedOnly] = React.useState(false);
+      const [refreshing, setRefreshing] = React.useState(false);
+      const [updatedAt, setUpdatedAt] = React.useState(null);
+      const [tokenRates, setTokenRates] = React.useState({});
+      const [insightMeta, setInsightMeta] = React.useState({ links: [], observedAt: null });
+      const ownerRef = React.useRef(null);
+      if (!ownerRef.current || ownerRef.current.workspace !== workspace) {
+        ownerRef.current = { workspace, active: true, sequence: 0, sending: false, loaded: false, samples: new Map() };
+      }
+      const owner = ownerRef.current;
+      const isCurrent = () => owner.active && ownerRef.current === owner;
+      const snapshotKey = "agents:" + String(props?.sessionId ?? "") + ":" + String(workspace ?? "");
+      const canSend = (a) => !!(a?.child_id && a?.parent_session_id && a?.live !== "gone");
       const load = React.useCallback(() => {
         const u = workspace ? graphUrl("/api/dsh-graph/agents", {}, workspace) : null;
-        if (!u) return;
-        fetch(u)
+        if (!u || ownerRef.current !== owner) return;
+        if (owner.inFlight && !owner.controller?.signal.aborted) return owner.inFlight;
+        const sequence = ++owner.sequence;
+        const latest = () => owner.active && ownerRef.current === owner && sequence === owner.sequence;
+        setRefreshing(true);
+        const controller = new AbortController(); owner.controller = controller;
+        const request = fetch(u, { signal: controller.signal })
           .then((r) => (r.ok ? r.json() : null))
           .then((d) => {
-            if (!aliveRef.current) return;
-            if (d?.ok) { setAgents(Array.isArray(d.agents) ? d.agents : []); setErr(null); }
+            if (!latest()) return;
+            if (d?.ok) {
+              const next = Array.isArray(d.agents) ? d.agents.filter((a) => a && typeof a === "object") : [];
+              const now = Date.now(), samples = new Map(), rates = {};
+              // Interval averages, never inferred from session lifetime. Identity changes reset the baseline.
+              for (const a of next) {
+                const key = JSON.stringify([a.parent_session_id, a.child_id, a.attempt, a.provider, a.model]);
+                const output = [a.out_tokens, a.output_tokens, a.outputTokens, a.completion_tokens].find((v) => typeof v === "number" && Number.isFinite(v) && v >= 0);
+                const kind = output != null ? "output" : "total";
+                const count = output ?? (typeof a.tokens === "number" && Number.isFinite(a.tokens) && a.tokens >= 0 ? a.tokens : null);
+                const prev = owner.samples.get(key), elapsed = prev ? (now - prev.at) / 1000 : 0;
+                if (a.child_id && a.live === "running" && count != null) {
+                  if (prev?.kind === kind && elapsed >= 1 && elapsed <= 60 && count >= prev.count) {
+                    rates[key] = { value: (count - prev.count) / elapsed, kind, seconds: elapsed, at: now };
+                  }
+                  samples.set(key, { count, kind, at: now });
+                }
+              }
+              owner.samples = samples;
+              setTokenRates(rates);
+              owner.loaded = true;
+              setAgents(next); setErr(null); setUpdatedAt(Date.now());
+              graphPageSnapshot(snapshotKey, { agents: next, links: d.links, observedAt: d.observed_at, at: Date.now() });
+              setInsightMeta({ links: Array.isArray(d.links) ? d.links : [], observedAt: d.observed_at ?? null });
+              const valid = new Set(next.filter(canSend).map((a) => a.child_id));
+              setSelected((prev) => new Set([...prev].filter((id) => valid.has(id))));
+            }
             // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-            else setErr(d?.error ?? "接口返回异常");
+            else { owner.samples.clear(); setTokenRates({}); setErr(d?.error ?? "接口返回异常"); }
           })
-          .catch((e) => { if (aliveRef.current) setErr(String(e?.message ?? e)); });
+          .catch((e) => { if (latest()) { owner.samples.clear(); setTokenRates({}); setErr(String(e?.message ?? e)); } })
+          .finally(() => { if (owner.inFlight === request) owner.inFlight = null; if (latest()) setRefreshing(false); });
+        owner.inFlight = request;
+        return request;
       }, [workspace]);
       React.useEffect(() => {
-        aliveRef.current = true;
+        owner.active = true;
+        const snapshot = graphPageSnapshot(snapshotKey);
+        setAgents(snapshot?.agents ?? null); setErr(null); setSelected(new Set()); setOutputOpen(new Set());
+        setSendText(""); setPendingSends([]); setReceipts([]); setQuery(""); setLiveFilter("all"); setSelectedOnly(false);
+        setUpdatedAt(null); setTokenRates({}); owner.samples.clear(); owner.sending = false;
+        setInsightMeta({ links: snapshot?.links ?? [], observedAt: snapshot?.observedAt ?? null });
+        if (snapshot) setUpdatedAt(snapshot.at);
+        return () => { owner.active = false; owner.controller?.abort(); };
+      }, [workspace]);
+      React.useEffect(() => {
         load(); // 收起时也拉一次：给收起行的「在线数」
-        if (!open) return () => { aliveRef.current = false; };
+        if (!open) return;
         const t = setInterval(load, 10000); // 展开态 10s 轮询
-        return () => { aliveRef.current = false; clearInterval(t); };
+        return () => { clearInterval(t); };
       }, [open, load]);
       const toggleIn = (setter) => (id) => {
         setter((prev) => {
@@ -4185,33 +4256,54 @@
       const toggleOutput = toggleIn(setOutputOpen);
       const sendToSelected = () => {
         const text = sendText.trim();
-        if (!text || !Array.isArray(agents) || !selected.size) return;
-        const picks = agents
-          .filter((a) => a?.child_id && selected.has(a.child_id))
-          .map((a) => ({ childId: a.child_id, parentId: a.parent_session_id ?? null, goal: a.goal ?? "", text }));
+        if (!isCurrent() || !owner.loaded || owner.sending || !text || !Array.isArray(agents) || !selected.size) return;
+        const picks = [...new Map(agents
+          .filter((a) => canSend(a) && selected.has(a.child_id))
+          .map((a) => [a.child_id, { childId: a.child_id, parentId: a.parent_session_id ?? null, goal: a.goal ?? "", text }])).values()];
         if (!picks.length) return;
+        owner.sending = true;
         setReceipts([]);
         setPendingSends(picks);
       };
       const onReceipt = (childId, ok, text) => {
-        setReceipts((prev) => [...prev, { childId, ok, text }]);
+        if (!isCurrent()) return;
+        const goal = pendingSends.find((p) => p.childId === childId)?.goal ?? childId;
+        setReceipts((prev) => [...prev.filter((r) => r.childId !== childId), { childId, goal, ok, text }]);
       };
       const onSendDone = (childId) => {
-        setPendingSends((prev) => prev.filter((p) => p.childId !== childId));
+        if (!isCurrent()) return;
+        setPendingSends((prev) => {
+          const next = prev.filter((p) => p.childId !== childId);
+          if (!next.length) owner.sending = false;
+          return next;
+        });
       };
       const runningCount = (agents ?? []).filter((a) => a?.live === "running").length;
       const dotColor = (live) => (live === "running" ? "#3aa675" : live === "idle" ? "#e0a53a" : "#8a8a8a");
       // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
       const liveLabel = { running: "运行中", idle: "空闲", gone: "已结束", unknown: "未知" };
+      const liveKey = (a) => Object.hasOwn(liveLabel, a?.live) ? a.live : "unknown";
+      const needle = query.trim().toLocaleLowerCase();
+      const visibleAgents = (Array.isArray(agents) ? agents : []).filter((a) =>
+        (!selectedOnly || selected.has(a.child_id)) && (liveFilter === "all" || liveKey(a) === liveFilter) && (!needle ||
+          [a.goal, a.lane, a.provider, a.model, a.child_id, a.session_id].some((v) => String(v ?? "").toLocaleLowerCase().includes(needle))))
+        .slice().sort((a, b) => {
+          const rank = { running: 0, idle: 1, unknown: 2, gone: 3 };
+          const tokens = (v) => typeof v?.tokens === "number" && Number.isFinite(v.tokens) ? v.tokens : -1;
+          return (sortBy === "tokens" ? tokens(b) - tokens(a) : rank[liveKey(a)] - rank[liveKey(b)])
+            || String(a.goal ?? "").localeCompare(String(b.goal ?? ""));
+        });
+      const selectableVisible = visibleAgents.filter(canSend);
+      const visibleIds = new Set(visibleAgents.map((a) => a.child_id));
+      const hiddenSelections = [...selected].filter((id) => !visibleIds.has(id)).length;
+      const resetFilters = () => { setQuery(""); setLiveFilter("all"); setSelectedOnly(false); };
       // [v0.34] 问题 2（重点）：执行板统计与聚合。
       // 数据口径（严格「有则显示、无则 —，绝不编造」）：
       //   现有接口 GET /api/dsh-graph/agents 的字段为 goal/lane/attempt/child_id/parent_session_id/
       //   session_id/live/provider/model/detached/started_at/tokens/context_size。
-      //   其中 tokens 是**总量**（host 侧取自 session.usage.totalTokens），接口**没有**独立的
-      //   「输出 token / 输入 token」字段 ⇒ 本处对 out_tokens/in_tokens 只在后端补出时读取显示，
-      //   缺字段一律渲染「—」（聚合值也显示「—」而不是 0 或猜测值）。
-      //   同理「正在写入/读取的文件」「累计修改文件数」接口当前也未提供 ⇒ 读 writing/reading/
-      //   files_changed/files_written 等可能的别名字段，缺字段显示「—」。
+      //   host 已提供 in_tokens/out_tokens/files_changed_count，以及历史 files_changed/files_read。
+      //   字段可为空：缺失显示「—」，聚合只累计已知值并显示覆盖数量。
+      //   历史文件记录不代表当前读写；实时文件只读取明确的 writing/reading 兼容字段。
       // 兼容读法：任一别名字段命中且为有限数字/非空数组时才算「可得」。
       const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
       const pickNum = (o, names) => {
@@ -4248,12 +4340,17 @@
           outTokens,
           inTokens,
           totalTokens: num(a?.tokens),
+          tokenRate: owner.loaded ? (() => {
+            const rate = tokenRates[JSON.stringify([a.parent_session_id, a.child_id, a.attempt, a.provider, a.model])];
+            return rate && Date.now() - rate.at >= 0 && Date.now() - rate.at <= 60000 ? rate : null;
+          })() : null,
           filesWriting: pickList(a, ["writing", "writing_files", "files_writing"]),
           filesReading: pickList(a, ["reading", "reading_files", "files_reading", "files_touched"]),
-          filesChanged: pickNum(a, ["files_changed", "filesChanged", "files_written", "changed_files"]),
+          filesChanged: pickNum(a, ["files_changed_count", "files_changed", "filesChanged", "files_written", "changed_files"]),
         };
       };
       const agentRows = (Array.isArray(agents) ? agents : []).map(agentOf);
+      const usageKnown = agentRows.filter((r) => r.totalTokens != null).length;
       const stats = {
         total: Array.isArray(agents) ? agents.length : 0,
         running: runningCount,
@@ -4299,15 +4396,15 @@
       const conflictCount = activeFiles.filter((e) => e.writers.length > 1 || (e.writers.length > 0 && e.readers.length > 0)).length;
       const hasFileData = activeFiles.length > 0;
       // 统计条配色：显眼但不刺眼（深底 + 高对比文字，不用 var(--dsw-alias-*) —— 本机主题下会解析成白底白字）
-      const AB_STAT = { display: "flex", alignItems: "baseline", gap: 5, padding: "3px 9px", borderRadius: 6, border: "1px solid rgba(140,145,155,.4)", background: "#23252e", whiteSpace: "nowrap", flexShrink: 0 };
-      const AB_STAT_NUM = { fontSize: 15, fontWeight: 800, letterSpacing: 0.2, fontVariantNumeric: "tabular-nums" };
-      const AB_STAT_LBL = { fontSize: 10, opacity: 0.75 };
+      const AB_STAT = { display: "flex", flexDirection: "column", gap: 5, padding: "12px 14px", borderRadius: 10, border: "1px solid rgba(140,145,155,.25)", background: "rgba(23,34,53,.94)", minWidth: 0, flex: "1 1 125px" };
+      const AB_STAT_NUM = { fontSize: 23, fontWeight: 700, letterSpacing: 0.2, fontVariantNumeric: "tabular-nums" };
+      const AB_STAT_LBL = { fontSize: 12, color: "#bdc9da" };
       const statChip = (label, value, color, title) => h("span", {
         // i18n-keep(category-a)：本处新增的用户可见 UI 文案（统计条标签 / 悬浮说明）按要求直接使用中文（不新增 i18n 词条）。
         key: "st-" + label, style: { ...AB_STAT, borderColor: color + "66" }, title: title ?? (label + "：" + value),
       }, h("span", { style: { ...AB_STAT_NUM, color } }, value), h("span", { style: AB_STAT_LBL }, label));
-      const AB_BTN = { fontSize: 11, padding: "1px 6px", cursor: "pointer", background: "#2b2f3a", color: "#e6e6e6", border: "1px solid rgba(140,145,155,.55)", borderRadius: 4, flexShrink: 0, whiteSpace: "nowrap" };
-      const AB_INPUT = { background: "#20222a", color: "#e6e6e6", border: "1px solid rgba(140,145,155,.55)", borderRadius: 4, padding: "3px 6px", fontSize: 12, flex: 1, minWidth: 0, boxSizing: "border-box" };
+      const AB_BTN = { fontSize: 12, minHeight: 36, padding: "7px 11px", cursor: "pointer", background: "#25344b", color: "#e6edf7", border: "1px solid rgba(140,165,195,.4)", borderRadius: 8, flexShrink: 0, whiteSpace: "nowrap" };
+      const AB_INPUT = { background: "#111e31", color: "#e6edf7", border: "1px solid rgba(140,165,195,.4)", borderRadius: 8, padding: "8px 10px", fontSize: 13, flex: 1, minWidth: 0, minHeight: 38, boxSizing: "border-box" };
       const card = (a) => {
         const childId = a?.child_id ?? "";
         const key = childId || (String(a?.goal ?? "?") + "#" + String(a?.attempt ?? "?"));
@@ -4330,18 +4427,20 @@
           // [v0.34] 问题 2：版式更紧凑、信息密度更高 —— 页签形态改为**单行/单卡**清单式
           //（整行占满宽度，卡内三行：标识行 / 指标行 / 明细行），不再用 460px 卡片流式换行。
           // 看板内嵌形态（非 tab）尺寸不变（向后兼容 v0.28 语义）。
-          style: { minWidth: 0, flex: tabMode ? "1 1 100%" : "0 1 320px", border: "1px solid rgba(140,145,155,.35)", borderRadius: 6, padding: "4px 8px", background: "rgba(128,128,128,.07)", display: "flex", flexDirection: "column", gap: 2 },
+          style: { minWidth: 0, width: tabMode ? "100%" : undefined, boxSizing: "border-box", flex: tabMode ? "1 1 100%" : "0 1 320px", border: "1px solid " + (sel ? "#79aaff" : "rgba(140,165,195,.25)"), borderLeft: "3px solid " + dotColor(live), borderRadius: 10, padding: "12px 14px", background: sel ? "#1d3453" : "rgba(22,33,51,.95)", display: "flex", flexDirection: "column", gap: 9, overflowWrap: "anywhere" },
         },
-          h("div", { style: { display: "flex", alignItems: "center", gap: 6, minWidth: 0 } },
+          h("div", { style: { display: "flex", alignItems: "center", gap: 8, minWidth: 0, flexWrap: "wrap" } },
             h("input", {
-              type: "checkbox", checked: sel, disabled: !childId,
+              type: "checkbox", checked: sel, disabled: !canSend(a) || pendingSends.length > 0,
               onChange: () => toggleSel(childId),
               // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-              title: "勾选后可批量发送消息到所选会话",
-              style: { flexShrink: 0, cursor: childId ? "pointer" : "default" },
+              title: canSend(a) ? "勾选后可批量发送消息到所选会话" : "会话已结束或缺少会话标识，无法排队发送",
+              // i18n-keep(category-a)：执行板可访问的选择标签。
+              "aria-label": "选择会话 " + String(a?.goal ?? childId),
+              style: { flexShrink: 0, width: 18, height: 18, cursor: canSend(a) ? "pointer" : "default", accentColor: "#79aaff" },
             }),
             h("span", { title: liveLabel[live] ?? String(live), style: { flexShrink: 0, width: 8, height: 8, borderRadius: "50%", background: dotColor(live), display: "inline-block" } }),
-            h("span", { style: { fontSize: 12, fontWeight: 700, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, String(a?.goal ?? "(未知目标)")),
+            h("span", { title: String(a?.goal ?? ""), style: { fontSize: 14, fontWeight: 650, minWidth: 80, flex: "1 1 180px", overflowWrap: "anywhere", lineHeight: 1.5 } }, String(a?.goal ?? "(未知目标)")),
             a?.attempt != null ? h("span", { style: { fontSize: 10, opacity: 0.7, flexShrink: 0 } }, "att " + String(a.attempt)) : null,
             a?.lane ? h("span", { style: { fontSize: 10, opacity: 0.55, flexShrink: 0 } }, String(a.lane)) : null,
             // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
@@ -4349,7 +4448,9 @@
             h("span", { style: { flex: 1 } }),
             h("button", {
               className: "dg-btn", style: AB_BTN,
-              title: "展开/收起该会话最近输出（实时流，受设置里「实时代理输出」开关控制）",
+              title: "查看或收起该会话最近输出（受实时代理输出设置控制）",
+              disabled: !childId,
+              "aria-expanded": childId ? outputOpen.has(childId) : false,
               onClick: () => toggleOutput(childId),
             }, (outputOpen.has(childId) ? "▾ 输出" : "▸ 输出")),
             childId
@@ -4357,61 +4458,115 @@
               ? sessionLinkBtn(a.parent_session_id, childId, "↗ 转到对话")
               : h("button", { className: "dg-btn", style: { ...AB_BTN, opacity: 0.45, cursor: "default" }, disabled: true, title: "缺少子会话 id，无法跳转" }, "↗ 转到对话")),
           // [v0.34] 问题 2：指标行 —— 输出/输入 token、总量、改动文件数（缺失一律「—」）
-          h("div", { style: { fontSize: 11, opacity: 0.9, display: "flex", gap: 8, flexWrap: "wrap", minWidth: 0 } },
-            h("span", null, "模型：" + (a?.provider ?? "—") + "/" + (a?.model ?? "—")),
+          h("div", { style: { fontSize: 12, color: "#c8d4e6", lineHeight: 1.6, display: "flex", gap: "4px 14px", flexWrap: "wrap", minWidth: 0 } },
+            h("span", { style: { minWidth: 0, overflowWrap: "anywhere" } }, "模型：" + (a?.provider ?? "—") + "/" + (a?.model ?? "—")),
             // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-            h("span", { style: { color: r.outTokens != null ? "#7fb2ff" : undefined } }, "输出 token：" + fmtNum(r.outTokens)),
-            h("span", { style: { color: r.inTokens != null ? "#c9a4ff" : undefined } }, "输入 token：" + fmtNum(r.inTokens)),
+            r.outTokens != null ? h("span", { style: { color: "#7fb2ff" } }, "输出 token：" + fmtNum(r.outTokens)) : null,
+            r.inTokens != null ? h("span", { style: { color: "#c9a4ff" } }, "输入 token：" + fmtNum(r.inTokens)) : null,
             h("span", null, "总 token：" + fmtNum(r.totalTokens)),
-            h("span", null, "改动文件：" + fmtNum(r.filesChanged)),
+            // i18n-keep(category-a)：区分输出速度与总用量速度，明确刷新区间平均值。
+            h("span", { className: "dg-agents-speed", style: { color: r.tokenRate ? "#6ee7c0" : "#bdc9da", fontVariantNumeric: "tabular-nums" },
+              title: r.tokenRate ? "最近 " + r.tokenRate.seconds.toFixed(1) + " 秒的用量增量平均值；不是逐 Token 流式速度" : "运行中需两次有效采样；计数重置、读取失败或间隔超过60秒后重新采样" },
+              r.tokenRate ? (r.tokenRate.kind === "output" ? "输出速度：" : "用量速度：") + r.tokenRate.value.toFixed(1) + " tok/s"
+                : "Token 速度：" + (live === "running" ? "采样中" : live === "idle" ? "已暂停" : live === "gone" ? "已结束" : "—")),
+            r.filesChanged != null ? h("span", null, "改动文件：" + fmtNum(r.filesChanged)) : null,
             // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-            h("span", { style: { opacity: 0.7 } }, "ctx：" + fmtNum(r.a?.context_size))),
+            r.a?.context_size != null ? h("span", { style: { opacity: 0.7 } }, "ctx：" + fmtNum(r.a?.context_size)) : null),
           // [v0.34] 问题 2：读写文件行（接口未提供时显示「—」而非留空）
-          h("div", { style: { fontSize: 11, opacity: 0.8, display: "flex", gap: 8, flexWrap: "wrap", minWidth: 0 } },
+          filesText ? h("div", { style: { fontSize: 12, color: "#bdc9da", display: "flex", gap: 8, flexWrap: "wrap", minWidth: 0 } },
             // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
             h("span", { style: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } },
               "正在读写：" + (filesText || "—")),
-            a?.session_id ? h("span", { style: { opacity: 0.55, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, "sid " + String(a.session_id).slice(0, 10) + "…") : null),
+            a?.session_id ? h("span", { style: { opacity: 0.55, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, "sid " + String(a.session_id).slice(0, 10) + "…") : null) : null,
           // [v0.29] 问题 2：页签/侧边栏形态追加明细列（session id / parent_session_id /
           // started_at / detached）——比看板内嵌形态更详细；字段缺失一律显示「—」。
           tabMode
-            ? h("div", { style: { fontSize: 11, opacity: 0.75, display: "flex", gap: 8, flexWrap: "wrap", minWidth: 0 } },
+            ? h("details", { className: "dg-agents-detail", style: { fontSize: 12, color: "#bdc9da", minWidth: 0, lineHeight: 1.7 } },
+                // i18n-keep(category-a)：会话技术字段按需展开。
+                h("summary", { style: { cursor: "pointer", minHeight: 28 } }, "会话详情"),
+                h("div", { style: { display: "flex", gap: "4px 14px", flexWrap: "wrap", minWidth: 0, overflowWrap: "anywhere" } },
+                // i18n-keep(category-a)：次要指标保留完整数据口径。
+                h("span", null, "输出 token：" + fmtNum(r.outTokens)),
+                h("span", null, "输入 token：" + fmtNum(r.inTokens)),
+                h("span", null, "改动文件：" + fmtNum(r.filesChanged)),
                 h("span", { style: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, "session id：" + (a?.session_id ?? "—")),
                 h("span", null, "parent：" + (a?.parent_session_id ?? "—")),
                 h("span", null, "started：" + (a?.started_at ?? "—")),
                 // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-                h("span", null, "detached：" + (a?.detached === true ? "是" : a?.detached === false ? "否" : "—")))
+                h("span", null, "detached：" + (a?.detached === true ? "是" : a?.detached === false ? "否" : "—"))),
+                // i18n-keep(category-a)：历史文件记录与实时活动分开呈现。
+                h("div", { style: { overflowWrap: "anywhere" } }, "改动记录：" + (Array.isArray(a?.files_changed) ? (a.files_changed.length ? a.files_changed.map(shortFile).join("、") : "无记录") : "—")),
+                h("div", { style: { overflowWrap: "anywhere" } }, "读取记录：" + (Array.isArray(a?.files_read) ? (a.files_read.length ? a.files_read.map(shortFile).join("、") : "无记录") : "—")))
             : null,
           outputOpen.has(childId) && childId
             ? h(LiveStrip, { parentId: a.parent_session_id ?? null, childId })
             : null);
       };
+      const composer = open && (selected.size > 0 || pendingSends.length > 0 || receipts.length > 0)
+          ? h("div", { className: "dg-agents-composer", style: { marginTop: 12, padding: "12px", border: "1px solid rgba(121,170,255,.45)", borderRadius: 10, background: "#172b46", display: "flex", flexDirection: "column", gap: 10, minWidth: 0 } },
+              h("div", { style: { display: "flex", gap: 8, alignItems: "center", minWidth: 0, flexWrap: "wrap" } },
+                h("span", { style: { fontSize: 11, flexShrink: 0, whiteSpace: "nowrap" } }, "已选 " + selected.size + " 个会话："),
+                h("input", {
+                  style: { ...AB_INPUT, flex: "1 1 180px" }, value: sendText,
+                  // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
+                  placeholder: "输入要排队发送给所选会话的消息…",
+                  "aria-label": "批量消息内容",
+                  disabled: pendingSends.length > 0 || !selected.size,
+                  onChange: (e) => setSendText(e.target.value),
+                  onKeyDown: (e) => { if (e.key === "Enter" && !e.isComposing && !e.nativeEvent?.isComposing) sendToSelected(); },
+                }),
+                h("button", {
+                  className: "dg-btn", style: AB_BTN,
+                  disabled: pendingSends.length > 0 || !selected.size || !sendText.trim(),
+                  onClick: sendToSelected,
+                }, pendingSends.length > 0 ? "发送中…" : "发送到所选会话")),
+              receipts.length
+                // i18n-keep(category-a)：批量排队结果与回执关闭。
+                ? h("div", { role: "status", style: { display: "flex", flexDirection: "column", gap: 6, fontSize: 12 } },
+                    h("div", { style: { display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" } },
+                      h("span", null, "排队结果：成功 " + receipts.filter((r) => r.ok).length + " · 失败 " + receipts.filter((r) => !r.ok).length + " · 等待 " + pendingSends.length),
+                      h("button", { type: "button", className: "dg-btn", style: AB_BTN, disabled: pendingSends.length > 0, onClick: () => setReceipts([]) }, "关闭回执")),
+                    ...receipts.map((rc) => h("div", { key: rc.childId, style: { overflowWrap: "anywhere", color: rc.ok ? "#6ee7a0" : "#ffb3b3" } },
+                      (rc.ok ? "✅ " : "❌ ") + String(rc.goal ?? rc.childId) + "：" + rc.text)))
+                : null,
+              h("span", { className: "dg-hint", style: { fontSize: 10, opacity: 0.65 } },
+                // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
+                "消息经子代理会话排队（queue）投递，子代理空闲时取队列执行。"))
+          : null;
       return h("div", {
         className: "dg-agents-board",
         "data-dsh-agents-board": "",
-        style: { marginBottom: 8, border: "1px solid rgba(140,145,155,.35)", borderRadius: 6, background: "rgba(128,128,128,.05)", padding: "4px 10px 6px" },
+        "data-density": density,
+        // 侧边栏/页签由宿主提供固定高度时，执行板必须自己成为滚动边界。
+        // 否则长列表会把滚动责任推给 app frame（其 documentElement 通常 overflow:hidden），
+        // 表现为“侧边栏无法滑动”。内嵌看板保持原有自然高度，避免改变主看板布局。
+        style: { marginBottom: 8, minWidth: 0, flexShrink: 0, boxSizing: "border-box", color: "#e6edf7", border: "1px solid rgba(140,165,195,.25)", borderRadius: 14, background: "rgba(13,23,39,.94)", padding: "16px", overflowWrap: "anywhere", ...(tabMode ? { maxHeight: "calc(100vh - 104px)", overflowY: "auto", overscrollBehavior: "contain", scrollbarGutter: "stable" } : {}) },
       },
         h("div", {
           style: { display: "flex", alignItems: "center", gap: 8, minHeight: 24, cursor: tabMode ? "default" : "pointer", userSelect: "none", flexWrap: "wrap" },
           onClick: tabMode ? undefined : () => setOpen((v) => !v),
         },
           // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-          h("strong", { style: { fontSize: 12, whiteSpace: "nowrap" } }, (tabMode ? "" : (open ? "▾" : "▸")) + " 🛰 任务执行板"),
+          h("strong", { style: { fontSize: 18, lineHeight: 1.5, whiteSpace: "nowrap" } }, (tabMode ? "" : (open ? "▾" : "▸")) + " 🛰 任务执行板"),
           h("span", { style: { fontSize: 11, opacity: 0.9, whiteSpace: "nowrap" } },
-            !workspace ? "（工作区未确定）" : agents == null ? "（读取中…）" : ("运行中 " + runningCount + " / 共 " + agents.length)),
+            !workspace ? "（工作区未确定）" : agents == null ? (err ? "（暂不可用）" : "（读取中…）") : ("运行中 " + runningCount + " / 共 " + agents.length)),
           h("span", { className: "dg-hint", style: { fontSize: 11, opacity: 0.7, minWidth: 0, flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } },
             tabMode
               // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-              ? "当前工作区子代理一览：顶部统计条 + 每行一张卡（状态/token/读写文件/模型/会话）+ 底部汇总（按目标、按模型、活跃文件冲突高亮）；10 秒自动刷新，可勾选多张卡批量发送消息"
+              ? "10 秒自动刷新 · 选择会话后可批量排队发送消息"
               : "当前工作区子代理会话一览；展开后 10 秒自动刷新，可勾选多张卡批量发送消息"),
           // [v0.29] 问题 2：页签形态不提供折叠开关（它就是这个页签的全部内容，收起等于空白页）
+          // i18n-keep(category-a)：执行板刷新状态与手动刷新。
+          h("span", { role: "status", style: { fontSize: 12, color: "#bdc9da" } }, refreshing ? "更新中…" : updatedAt ? "更新于 " + new Date(updatedAt).toLocaleTimeString() : ""),
+          h("button", { type: "button", className: "dg-btn", style: AB_BTN, disabled: refreshing || !workspace,
+            onClick: (e) => { e.stopPropagation(); load(); }, "aria-label": "刷新执行任务" }, "刷新"),
           tabMode ? null : h("button", {
             className: "dg-btn", style: { ...AB_BTN, marginLeft: 4 },
             title: open ? "收起任务执行板" : "展开任务执行板",
             onClick: (e) => { e.stopPropagation(); setOpen((v) => !v); },
           // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
           }, open ? "收起" : "展开")),
-        err ? h("div", { style: { fontSize: 11, color: "#f08080", marginTop: 2 } }, "读取失败：" + err) : null,
+        err ? h("div", { role: "alert", style: { fontSize: 12, color: "#ffb3b3", marginTop: 8 } }, "读取失败：" + err) : null,
         // [v0.34] 问题 2：顶部统计条 —— 总子代理数 / 运行中 / 输出 token 合计 / 输入 token 合计 /
         // 累计修改文件数。全部取自同一份 agents 载荷（零新增请求、零新增状态真源）；
         // 接口未提供的字段（输出/输入 token、改动文件数）聚合值显示「—」，不显示 0 也不编造。
@@ -4419,15 +4574,16 @@
           ? h("div", {
               className: "dg-agents-stats",
               "data-dsh-agents-stats": "",
-              style: { display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6, minWidth: 0, alignItems: "stretch" },
+              style: { display: "grid", gap: 8, marginTop: 14, minWidth: 0, alignItems: "stretch" },
             },
       // i18n-keep(category-a)：任务执行板的新增中文 UI 文案（按项目约定直接使用中文）。
               statChip("总子代理", fmtNum(stats.total), "#e6e6e6", "本工作区已绑定子代理的 attempt 总数（含已结束）"),
               statChip("运行中", fmtNum(stats.running), "#3aa675", "live=running 的子代理数"),
-              statChip("输出 token 合计", fmtNum(stats.outTotal), "#7fb2ff", "所有子代理输出 token 之和（接口未提供该字段时显示「—」）"),
-              statChip("输入 token 合计", fmtNum(stats.inTotal), "#c9a4ff", "所有子代理输入 token 之和（接口未提供该字段时显示「—」）"),
-              statChip("总 token 合计", fmtNum(stats.tokensTotal), "#e0a53a", "所有子代理 tokens 字段之和（接口给的是总量）"),
-              statChip("累计修改文件数", fmtNum(stats.filesTotal), "#4cc9c9", "所有子代理累计修改文件数之和（接口未提供该字段时显示「—」）"),
+              statChip("空闲", fmtNum(agentRows.filter((r) => r.live === "idle").length), "#f4c875"),
+              stats.outTotal != null ? statChip("输出 token 合计", fmtNum(stats.outTotal), "#7fb2ff") : null,
+              stats.inTotal != null ? statChip("输入 token 合计", fmtNum(stats.inTotal), "#c9a4ff") : null,
+              statChip("已知 Token", fmtNum(stats.tokensTotal), "#e0a53a", "仅累计可读取的会话用量，缺失数据未计入"),
+              stats.filesTotal != null ? statChip("累计修改文件数", fmtNum(stats.filesTotal), "#4cc9c9") : null,
       // i18n-keep(category-a)：任务执行板的新增中文 UI 文案（按项目约定直接使用中文）。
               activeFiles.length
                 ? statChip("冲突文件", fmtNum(conflictCount), conflictCount > 0 ? "#f08080" : "#8a8a8a", "多个子代理同时写入（或边写边读）同一文件的数量")
@@ -4435,10 +4591,43 @@
                 : null)
           : null,
       // i18n-keep(category-a)：任务执行板的新增中文 UI 文案（按项目约定直接使用中文）。
+        // i18n-keep(category-a)：显示用量覆盖范围，避免将部分汇总误读为完整总量。
+        open && Array.isArray(agents) ? h("div", { style: { fontSize: 12, color: "#bdc9da", marginTop: 8, lineHeight: 1.6 } }, "用量可读 " + usageKnown + " / " + stats.total + " 个会话 · 速度为刷新区间平均值") : null,
+        open && Array.isArray(agents) ? h(ExecutionInsights, { agents, links: insightMeta.links, observedAt: insightMeta.observedAt }) : null,
+        // i18n-keep(category-a)：执行板搜索、筛选、排序与批量选择。
+        open && Array.isArray(agents) ? h("div", { className: "dg-agents-toolbar", style: { display: "flex", flexDirection: "column", gap: 10, marginTop: 16 } },
+          h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
+            h("input", { type: "search", "aria-label": "搜索执行任务", placeholder: "搜索任务、模型或会话…", value: query,
+              style: { ...AB_INPUT, flex: "1 1 180px" }, onChange: (e) => setQuery(e.target.value) }),
+            // i18n-keep(category-a)：排序控件与选项。
+            h("select", { "aria-label": "任务排序", value: sortBy, style: { ...AB_INPUT, flex: "0 1 150px" }, onChange: (e) => setSortBy(e.target.value) },
+              h("option", { value: "status" }, "运行优先"), h("option", { value: "tokens" }, "Token 用量优先")),
+            // i18n-keep(category-a)：显示密度切换。
+            h("div", { role: "group", "aria-label": "显示密度", style: { display: "flex", gap: 4 } },
+              ...[["comfortable", "舒适"], ["compact", "紧凑"]].map(([key, label]) => h("button", { type: "button", key, className: "dg-btn", "aria-pressed": density === key,
+                style: { ...AB_BTN, background: density === key ? "#31558b" : "#18263b" }, onClick: () => setDensity(key) }, label)))),
+          h("div", { style: { display: "flex", gap: 6, flexWrap: "wrap" }, role: "group", "aria-label": "会话状态筛选" },
+            // i18n-keep(category-a)：状态筛选标签。
+            ...["all", "running", "idle", "gone", "unknown"].map((key) => h("button", { type: "button", key, className: "dg-btn",
+              style: { ...AB_BTN, background: liveFilter === key ? "#31558b" : "#18263b", borderColor: liveFilter === key ? "#79aaff" : "rgba(140,165,195,.25)" },
+              "aria-pressed": liveFilter === key, onClick: () => setLiveFilter(key), "data-agents-filter": key },
+              h("span", null, key === "all" ? "全部" : liveLabel[key]), " " + (key === "all" ? agents.length : agents.filter((a) => liveKey(a) === key).length)))),
+          // i18n-keep(category-a)：搜索结果计数与选择工具。
+          h("div", { style: { display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8, fontSize: 12, color: "#bdc9da" } },
+            h("span", { role: "status" }, "显示 " + visibleAgents.length + " / " + agents.length + " · 已选 " + selected.size + (hiddenSelections ? "（" + hiddenSelections + " 个不在当前结果）" : "")),
+            h("button", { type: "button", className: "dg-btn", style: AB_BTN, disabled: pendingSends.length > 0 || !selectableVisible.length,
+              onClick: () => setSelected((prev) => new Set([...prev, ...selectableVisible.map((a) => a.child_id)])) }, "选择当前结果"),
+            h("button", { type: "button", className: "dg-btn", style: AB_BTN, disabled: pendingSends.length > 0 || !selected.size, onClick: () => { setSelected(new Set()); setSelectedOnly(false); } }, "清空选择"),
+            // i18n-keep(category-a)：选择范围与筛选重置。
+            h("button", { type: "button", className: "dg-btn", style: AB_BTN, "aria-pressed": selectedOnly, disabled: !selected.size && !selectedOnly, onClick: () => setSelectedOnly((v) => !v) }, "仅看已选"),
+            (needle || liveFilter !== "all" || selectedOnly) ? h("button", { type: "button", className: "dg-btn", style: AB_BTN, onClick: resetFilters }, "重置筛选") : null)) : null,
+        composer,
         open && Array.isArray(agents)
           ? (agents.length
       // i18n-keep(category-a)：任务执行板的新增中文 UI 文案（按项目约定直接使用中文）。
-              ? h("div", { style: { display: "flex", flexWrap: "wrap", gap: 4, marginTop: 6, minWidth: 0, flexDirection: tabMode ? "column" : "row" } }, ...agents.map(card))
+              ? visibleAgents.length ? h("div", { style: { display: "flex", flexWrap: "wrap", gap: 10, marginTop: 12, minWidth: 0, flexDirection: tabMode ? "column" : "row" } }, ...visibleAgents.map(card))
+                // i18n-keep(category-a)：筛选无匹配的空态。
+                : h("div", { role: "status", style: { padding: "24px 12px", color: "#bdc9da", textAlign: "center" } }, "没有匹配的会话，试试调整搜索或状态筛选。")
               : h("div", { style: { fontSize: 11, opacity: 0.7, marginTop: 4 } }, "暂无子代理会话（执行中的目标派发子代理后会出现在这里）"))
       // i18n-keep(category-a)：任务执行板的新增中文 UI 文案（按项目约定直接使用中文）。
           : null,
@@ -4446,13 +4635,13 @@
       // i18n-keep(category-a)：任务执行板的新增中文 UI 文案（按项目约定直接使用中文）。
         // ① 按目标聚合 ② 按模型聚合 ③ 当前活跃文件列表（多写/边写边读高亮冲突）。
         open && tabMode && Array.isArray(agents) && agents.length
-          ? h("div", {
+          ? h("details", {
               className: "dg-agents-summary",
               "data-dsh-agents-summary": "",
               style: { marginTop: 8, paddingTop: 6, borderTop: "1px dashed rgba(140,145,155,.4)", display: "flex", flexDirection: "column", gap: 6, minWidth: 0 },
             },
               // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-              h("div", { style: { fontSize: 12, fontWeight: 700 } }, "📊 汇总"),
+              h("summary", { style: { fontSize: 13, fontWeight: 600, cursor: "pointer", padding: "8px 0" } }, "📊 汇总 · 按目标、模型与活跃文件查看"),
               h("div", { style: { display: "flex", flexDirection: "column", gap: 2, minWidth: 0 } },
                 h("div", { style: { fontSize: 11, fontWeight: 600, opacity: 0.85 } }, "按目标聚合（token 合计 / 子代理数）"),
                 ...byGoal.map((g) => h("div", {
@@ -4505,31 +4694,6 @@
                       // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
                       "—（接口暂未提供「正在读写的文件」字段；后端补齐后此处自动显示）")))
           : null,
-        open && selected.size > 0
-          ? h("div", { style: { marginTop: 6, padding: "6px 8px", border: "1px solid rgba(76,141,255,.4)", borderRadius: 6, background: "rgba(76,141,255,.07)", display: "flex", flexDirection: "column", gap: 4 } },
-              h("div", { style: { display: "flex", gap: 6, alignItems: "center", minWidth: 0 } },
-                h("span", { style: { fontSize: 11, flexShrink: 0, whiteSpace: "nowrap" } }, "已选 " + selected.size + " 个会话："),
-                h("input", {
-                  style: AB_INPUT, value: sendText,
-                  // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-                  placeholder: "输入要排队发送给所选会话的消息…",
-                  onChange: (e) => setSendText(e.target.value),
-                  onKeyDown: (e) => { if (e.key === "Enter") sendToSelected(); },
-                }),
-                h("button", {
-                  className: "dg-btn", style: AB_BTN,
-                  disabled: pendingSends.length > 0 || !sendText.trim(),
-                  onClick: sendToSelected,
-                }, pendingSends.length > 0 ? "发送中…" : "发送到所选会话")),
-              receipts.length
-                ? h("div", { style: { display: "flex", flexDirection: "column", gap: 1 } },
-                    ...receipts.map((rc, i) => h("div", { key: i, style: { fontSize: 11, color: rc.ok ? "#6ee7a0" : "#f08080" } },
-                      (rc.ok ? "✅ " : "❌ ") + String(rc.childId ?? "").slice(0, 8) + "…：" + rc.text)))
-                : null,
-              h("span", { className: "dg-hint", style: { fontSize: 10, opacity: 0.65 } },
-                // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-                "消息经子代理会话排队（queue）投递，子代理空闲时取队列执行。"))
-          : null,
         // 多选发送执行器：pendingSends 里每个 childId 一个隐藏 sender（逐个排队，就地回执）
         pendingSends.map((p) => h(AgentSender, {
           key: "send-" + p.childId,
@@ -4548,7 +4712,7 @@
       return h("div", {
         className: "dg-agents-tab",
         "data-dsh-agents-tab": "",
-        style: { padding: "8px 10px", minWidth: 0, display: "flex", flexDirection: "column", gap: 6 },
+        style: { padding: "8px 10px", minWidth: 0, minHeight: 0, height: "100%", maxHeight: "calc(100dvh - 110px)", flex: "1 1 0", boxSizing: "border-box", overflowY: "auto", overflowX: "hidden", overscrollBehaviorY: "contain", scrollbarGutter: "stable", display: "flex", flexDirection: "column", gap: 6 },
       },
         !ws
           // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。

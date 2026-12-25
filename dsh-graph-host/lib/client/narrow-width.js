@@ -35,8 +35,11 @@ const NARROW_SINGLE_VERSION_MAX_WIDTH = 480;
  * @param {number|undefined|null} width 看板根容器实测宽度（px）
  * @returns {"wide"|"narrow"|"single"}
  */
-function boardWidthTier(width) {
+function boardWidthTier(width, availableHeight) {
   const w = typeof width === "number" && Number.isFinite(width) ? width : Infinity;
+  // A tablet/portrait panel can exceed 480px yet still require horizontal
+  // scrolling across all six stages. Use its measured visible height too.
+  if (w < 900 && Number.isFinite(availableHeight) && availableHeight > w) return "single";
   if (w < NARROW_SINGLE_VERSION_MAX_WIDTH) return "single";
   if (w < NARROW_TOOLBAR_MAX_WIDTH) return "narrow";
   return "wide";
@@ -48,8 +51,8 @@ function shouldCollapseToolbar(width) {
 }
 
 /** <480px 进入单泳道档（单版本 / 单 backlog / 单独立目标三选一）。 */
-function isSingleVersionTier(width) {
-  return boardWidthTier(width) === "single";
+function isSingleVersionTier(width, availableHeight) {
+  return boardWidthTier(width, availableHeight) === "single";
 }
 
 /**

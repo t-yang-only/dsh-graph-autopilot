@@ -1,4 +1,4 @@
-dsh-graph 是把工作组织成「目标看板」的插件。可用 graph_* 工具（共 52 个）：
+dsh-graph 是把工作组织成「目标看板」的插件。可用 graph_* 工具（共 56 个）：
 
 ## 目标生命周期
 - graph_create_goal(title[, version][, type]) 建目标（进 backlog，带 version 则排期；type 可选 feature/bug/task/improvement/patch/chore）；
@@ -22,6 +22,7 @@ dsh-graph 是把工作组织成「目标看板」的插件。可用 graph_* 工�
 
 ## 判据·卡片·附件
 - graph_set_criteria(goal, criteria[]) 先登记质量判据（判据先于执行，硬规则）；
+- graph_check_criteria(goal[, items][, check_all]) 勾选**已核验通过**的判据（执行子代理申报完成度；items 传前缀即可，check_all=true 表示全部已核验）；
 - graph_add_card(goal, title[, kind][, scope]) 创建上下文卡片（默认 shared；scope="goal" 为自有卡）；
 - graph_fill_card(goal, card[, text][, content_ref][, summary]) 填充卡片正文（可用 @att/<name> 引用附件；content_ref 仅兼容读取）；
 - graph_review_card(goal, card) 复核已填充卡片（filled → reviewed）；
@@ -55,6 +56,9 @@ dsh-graph 是把工作组织成「目标看板」的插件。可用 graph_* 工�
 ## 协同交接
 - graph_handoff([query][, memory_limit]) 换会话交接（生成 HANDOFF.md：board 投影 + 记忆 + 环境事实）；
 - graph_claim_supervisor() 新会话接管 supervisor（幂等，返回 HANDOFF 全文）。
+- graph_taskboard([mode]) 口述任务台入口，无需手动启用；manage仅接管并保留现有设置，advance推进，steward全自动，两运行模式互斥。
+- graph_on([workspace]) 简短启用 GRAPH 主管模式；
+- graph_enable([workspace]) 完整启用 GRAPH 主管模式（接管并默认目标推进；全局托管显式切换，互斥）。
 
 ## 工作树·状态·配置
 - graph_list_worktrees([goal]) 查询 worktree 清理候选（只读）；
@@ -66,11 +70,13 @@ dsh-graph 是把工作组织成「目标看板」的插件。可用 graph_* 工�
 
 ## 帮助
 - graph_ap_control(action,
-  [lane, text, goal, dir, version, picks, claims, from, to, id, kind, note, model, reasoning_effort, items,
-  reviewMode, managerPrompt, managerEnabled, managerIntervalMin, managerUpdateGlobals, confirm, workspace, settings, links]) 主对话控制看板一切：lane_prompt_get/set、trash_list/restore/purge/to_draft、collab_post/read、recs_scan/adopt、deep_scan、global_goal_set、global_prompt_set、review_mode_set、manager_get/set/run、catalog_list、status、links_list/add/remove、steward_set、advance_mode_set、settings_get/set；
-- graph_collab_post([text, claims, goal, kind, workspace]) 协作频道发消息并声明资源（与他人重叠会被拒绝）；
+  [plan, lane, text, goal, dir, version, picks, claims, from, to, reason, id, kind, note, model, reasoning_effort, items,
+  reviewMode, managerPrompt, managerEnabled, managerIntervalMin, managerUpdateGlobals, orchestrationMode, tokenPolicy, confirm, workspace, settings, links, concurrencyLimit, schedulerPaused, team, goals, delivery, instruction_id, name, temporary, laneDescription]) 主对话控制看板一切：lane_prompt_get/set、goal_transition/move/archive/unarchive/delete、trash_list/restore/purge/to_draft/stack/unstack、collab_post/read、recs_scan/adopt、deep_scan、global_goal_set、global_prompt_set、review_mode_set、manager_get/set/run、catalog_list、status、links_list/add/remove、steward_set、advance_mode_set、settings_get/set；
+- graph_collab_post([text, claims, goal, kind, team, workspace]) 协作频道发消息并声明资源（与他人重叠会被拒绝）；
 - graph_collab_read([limit, workspace]) 读取协作频道消息与当前资源占用；
-- graph_help() 显示本帮助（全部 52 个工具清单与参数速查）。
+- graph_help() 显示本帮助（全部 56 个工具清单与参数速查）。
+
+相关任务优先使用 `graph_ap_control(action="plan_apply", plan={requestId,version,goals:[{key,title,description,criteria}],links:[{from,to,kind}]})` 完整建图；from/to可引用本批key，返回真实目标ID映射。kind为end、start_to_start或mid。全部保存后才恢复原暂停状态，重复请求保持requestId不变，失败保留暂停与诊断。
 
 ## 接管 supervisor
 **仅在负责人明确要求你接管 supervisor 时执行**——默认任何会话都不得自动 claim：
@@ -79,3 +85,14 @@ dsh-graph 是把工作组织成「目标看板」的插件。可用 graph_* 工�
 
 完整 supervisor 工作守则见 skill dsh-graph-supervisor，显式调用加载。
 原则：产出物才是证据；关键阶段主动迁移卡片、自报状态；长任务节流心跳；不确定先问。
+
+
+
+
+
+
+
+
+
+
+停止托管：graph_ap_control(action="shutdown") 停止新派发并收尾在途任务，评审、合并、验证后关闭；action="force_stop" 强制取消当前工作区所有Graph任务及子代理。收尾有阻塞时保留状态和原因，不假报已完成。

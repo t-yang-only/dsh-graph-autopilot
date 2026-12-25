@@ -7,38 +7,67 @@
 let apDragPick = null; // {kind:"rec"|"tpl", idx}
 let apPanelWorkspace = null;
 let apNoticeSink = null; // AutopilotPanel 挂载时注册：给协议函数（非 React 上下文）回显结果
-function apDragStart(kind, idx) { apDragPick = { kind, idx }; }
+// i18n-keep(category-a)：API排队和真实上游响应诊断，不将响应块或字符数当作token。
+function apApiQueueStatus(queue) {
+  const seconds = value => Math.floor(Math.max(0, Number.isFinite(value) ? value : 0) / 1000);
+  const waiting = Math.max(0, Number(queue?.waitingResponse) || 0);
+  const longest = seconds(queue?.longestResponseWaitMs);
+  const title = [
+    `仅托管子任务跨工作区共用请求队列，普通对话不限流；托管请求至少间隔 ${seconds(queue?.startIntervalMs ?? 3000)} 秒`,
+    queue?.queued > 0 ? `最长排队 ${seconds(queue.oldestQueuedMs)} 秒` : "当前没有排队请求",
+    ...(queue?.activeRequests ?? []).map(request => `${[request.backend ?? request.provider, request.model].filter(Boolean).join(" / ") || "请求"}：${request.phase === "waiting-response" ? `等待上游响应 ${seconds(request.ageMs)} 秒` : request.phase === "external" ? `外部执行 ${seconds(request.ageMs)} 秒` : `接收中，距最近响应 ${seconds(request.quietMs)} 秒`}`),
+    `托管模型首响应等待上限 ${seconds(queue?.firstResponseTimeoutMs ?? 180000)} 秒；响应中断等待上限 ${seconds(queue?.responseIdleTimeoutMs ?? 300000)} 秒。超时会中止本次请求并释放槽位，由任务恢复流程处理；普通对话不受此限制。`,
+    "收到响应不代表已有Token用量；外部 Codex/Claude 执行仍等待原生结果，不按流式响应超时取消。",
+  ].join("\n");
+  return { title, waiting, longest, label: `API ${queue?.active ?? 0}/${queue?.limit ?? 6} · 排队 ${queue?.queued ?? 0}${waiting ? ` · 待响应 ${waiting}（${longest}秒）` : ""}` };
+}
+function apDragStart(kind, idx, workspace = apPanelWorkspace, scope = "workspace") { apDragPick = { kind, idx, workspace, scope }; }
 function apDragEnd() { apDragPick = null; }
 function apNotify(text) { try { apNoticeSink && apNoticeSink(text); } catch { /* 面板未挂载 */ } }
-function apAdoptIntoLane(target) {
+function apAdoptIntoLane(target, workspace = apPanelWorkspace) {
   const pick = apDragPick;
   apDragPick = null;
-  if (!pick || !apPanelWorkspace) return;
+  if (!pick || !workspace) return;
+  // i18n-keep(category-a)：跨工作区拖放必须明确目标且仅共享模板可跨区。
+  if (pick.workspace && pick.workspace !== workspace && !(pick.kind === "tpl" && pick.scope === "global")) {
+    apNotify("❌ 请在原工作区放置该条目"); return;
+  }
   const version = target === undefined ? null : target;
   // [v0.18] 从回收站拖出：恢复该目标并直接落到目标泳道
   if (pick.kind === "trash") {
-    // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
+    // [v0.51] 三种语义：① 版本条目（drag key 前缀 "v:"）→ restore-version 整体还原；
+    // ② 落在草稿行（target=null）→ to-draft 撤回草稿（force，与看板卡片「→草稿」同路径）；
+    // ③ 落在版本/独立泳道 → restore-goal 落到该泳道。
+    const dragKey = String(pick.idx ?? "");
+    const isVersion = dragKey.startsWith("v:");
+    // i18n-keep(category-a)：本处新增的用户可见提示文案按要求直接使用中文（不新增 i18n 词条）。
     apNotify("… 正在从回收站恢复到 " + (version || "草稿"));
+    const body = isVersion
+      ? { action: "restore-version", dir: dragKey.slice(2) }
+      : version
+        ? { action: "restore-goal", goal: dragKey, version }
+        : { action: "to-draft", goal: dragKey, force: true };
     fetch("/api/dsh-graph-autopilot/trash", {
       method: "POST", credentials: "same-origin",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ workspace: apPanelWorkspace, action: "restore-goal", goal: pick.idx, version }),
+      body: JSON.stringify({ workspace, ...body }),
     })
       .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
       .then(({ ok, d }) => {
+        // i18n-keep(category-a)：本段恢复结果提示文案按要求直接使用中文（不新增 i18n 词条）。
         if (!ok) { apNotify("❌ 恢复失败：" + (d?.error ?? "未知错误")); return; }
         apNotify("✅ 已恢复并落到 " + (version || "草稿") + "：" + (d?.restored ?? ""));
         window.dispatchEvent(new CustomEvent("autopilot:trash-changed"));
         window.dispatchEvent(new CustomEvent("autopilot:adopted", { detail: d }));
       })
-      // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
+      // i18n-keep(category-a)：本处新增的用户可见提示文案按要求直接使用中文（不新增 i18n 词条）。
       .catch((e) => apNotify("❌ 网络错误：" + (e?.message ?? e)));
     return;
   }
   const isTpl = pick.kind === "tpl";
   const payload = isTpl
-    ? { workspace: apPanelWorkspace, template: pick.idx, version }
-    : { workspace: apPanelWorkspace, picks: [pick.idx], version };
+    ? { workspace, template: pick.idx, version }
+    : { workspace, picks: [pick.idx], version };
   apNotify("… 正在按" + (isTpl ? "模板" : "推荐") + "建目标");
   fetch("/api/dsh-graph-autopilot/" + (isTpl ? "template-apply" : "adopt"), {
     method: "POST", credentials: "same-origin",
@@ -141,20 +170,22 @@ function apStopLane(label) {
     .catch((e) => apNotify("❌ 网络错误：" + (e?.message ?? e)));
 }
 
-/** [v0.18] 看板卡片拖到回收站 = 归档该目标（可从回收站恢复） */
-function apArchiveGoal(goalId) {
-  if (!goalId || !apPanelWorkspace) return;
-  apNotify("… 正在移入回收站：" + goalId);
+/** Move a board goal into the recycle bin; preserve the existing storage API. */
+function apArchiveGoal(goalId, collection = "trash", workspace = apPanelWorkspace) {
+  if (!goalId || !workspace) return;
+  const archiving = collection === "archive";
+  // i18n-keep(category-a)：本处新增的用户可见提示文案按要求直接使用中文（不新增 i18n 词条）。
+  apNotify((archiving ? "… 正在归档：" : "… 正在移入回收站：") + goalId);
   fetch("/api/dsh-graph-autopilot/archive", {
     method: "POST", credentials: "same-origin",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ workspace: apPanelWorkspace, goal: goalId }),
+    body: JSON.stringify({ workspace, goal: goalId, collection }),
   })
     .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
     .then(({ ok, d }) => {
       // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-      if (!ok) { apNotify("❌ 移入回收站失败：" + (d?.error ?? "未知错误")); return; }
-      apNotify("🗑 已移入回收站：" + goalId + "（可在回收站恢复）");
+      if (!ok) { apNotify((archiving ? "❌ 归档失败：" : "❌ 移入回收站失败：") + (d?.error ?? "未知错误")); return; }
+      apNotify(archiving ? "📥 已归档：" + goalId : "🗑 已移入回收站：" + goalId + "（可在看板底部「回收站」行恢复或回草稿）");
       window.dispatchEvent(new CustomEvent("autopilot:trash-changed"));
       window.dispatchEvent(new CustomEvent("autopilot:adopted", { detail: { archived: goalId } }));
     })
@@ -163,89 +194,177 @@ function apArchiveGoal(goalId) {
 
 function AutopilotPanel(props) {
   const workspace = props?.workspace ?? null;
+  const requestScope = apUseRequestScope(workspace);
   apPanelWorkspace = workspace;
-  const [st, setSt] = React.useState(null);
-  const [versions, setVersions] = React.useState([]);
+  const [st, setSt] = apUseWorkspaceState(requestScope, null);
+  const [versions, setVersions] = apUseWorkspaceState(requestScope, []);
   // ⚠️ [v0.30] 以下「运行数据 / 输入草稿」**刻意不持久化**（重启会显示过期内容或错误草稿）：
   //    goalText/promptText（服务端真源，load() 拉回）、picked/runVersion（依赖当下服务端数据）、
   //    busy/msg（瞬时）、mgr/mgrPrompt（服务端 managerPrompt 为真源）、recHint（一次性输入）、
   //    laneText/lanePrompts（服务端真源 + 正在编辑的草稿）。只有用户显式选的界面开关才落盘。
-  const [goalText, setGoalText] = React.useState("");
-  const [promptText, setPromptText] = React.useState("");
+  const [goalText, setGoalText] = apUseWorkspaceState(requestScope, "");
+  const [promptText, setPromptText] = apUseWorkspaceState(requestScope, "");
   const [promptOpen, setPromptOpen] = apUsePersistedState("prompt-open", false); // [v0.30] 持久化：全局提示词展开
-  const [picked, setPicked] = React.useState({});
-  const [runVersion, setRunVersion] = React.useState("");
-  const [busy, setBusy] = React.useState("");
-  const [msg, setMsg] = React.useState("");
-  const [showArch, setShowArch] = apUsePersistedState("show-arch", false); // [v0.30] 持久化：归档清单展开
+  const [picked, setPicked] = apUseWorkspaceState(requestScope, {});
+  const [runVersion, setRunVersion] = apUseWorkspaceState(requestScope, "");
+  const [busy, setBusy] = apUseWorkspaceState(requestScope, "");
+  const [msg, setMsg] = apUseWorkspaceState(requestScope, "");
+  // [v0.55] 面板内的「已归档 N」清单已删除（用户：上面下面的重复的归档不要显示）——
+  // 已归档目标统一由看板底部「📥 归档」行呈现，这里只留「待归档」的已交付目标。
   // [v0.18] 推荐管理员 + 协作频道
-  const [mgr, setMgr] = React.useState(null);
-  const [mgrPrompt, setMgrPrompt] = React.useState("");
-  const [recHint, setRecHint] = React.useState(""); // [v0.19] 按输入内容推荐
+  const [mgr, setMgr] = apUseWorkspaceState(requestScope, null);
+  const [mgrPrompt, setMgrPrompt] = apUseWorkspaceState(requestScope, "");
+  const [recHint, setRecHint] = apUseWorkspaceState(requestScope, ""); // [v0.19] 按输入内容推荐
   const [laneSel, setLaneSel] = apUsePersistedState("lane-sel", ""); // [v0.30] 持久化：泳道职责下拉选择
-  const [laneText, setLaneText] = React.useState("");
-  const [lanePrompts, setLanePrompts] = React.useState({});
+  const [laneText, setLaneText] = apUseWorkspaceState(requestScope, "");
+  const [lanePrompts, setLanePrompts] = apUseWorkspaceState(requestScope, {});
   const [laneOpen, setLaneOpen] = apUsePersistedState("lane-open", false); // [v0.30] 持久化：泳道职责编辑展开
   // [v0.27] 推荐列表折叠开关（默认展开；折叠时只留「条数 + 提示」一行摘要）
   // [v0.30] recsOpen/mgrOpen 已持久化：刷新后保留「收起/展开」的选择（用户要求按键有记忆性）
   const [recsOpen, setRecsOpen] = apUsePersistedState("recs-open", true);
   const [mgrOpen, setMgrOpen] = apUsePersistedState("mgr-open", false);
-  const [collab, setCollab] = React.useState({ messages: [], claims: [] });
+  const [collab, setCollab] = apUseWorkspaceState(requestScope, { messages: [], claims: [], teams: [] });
+  const [collabTeam, setCollabTeam] = apUsePersistedState("collab-team", "");
   const [collabOpen, setCollabOpen] = apUsePersistedState("collab-open", false); // [v0.30] 持久化：协作频道展开
-  const [collabText, setCollabText] = React.useState("");
+  const [collabText, setCollabText] = apUseWorkspaceState(requestScope, "");
+  const [tokenRate, setTokenRate] = React.useState(null);
+  const [recentAgents, setRecentAgents] = React.useState([]);
+  const [execBoardOpen, setExecBoardOpen] = apUsePersistedState("exec-board-open", false);
+  const agentSamplesRef = React.useRef(new Map());
+  // [v0.65.138] 任务台全量刷新单飞：慢响应期间合并刷新触发，避免同时堆积多批重请求。
+  // A refresh gate belongs to one request scope; an old finally must not own the next workspace.
+  const loadInFlightRef = React.useMemo(() => ({ current: false }), [requestScope]);
+  const loadQueuedRef = React.useMemo(() => ({ current: false }), [requestScope]);
+  // [v0.65.139] 执行板统计也单飞；后台标签页不应继续请求会话/子代理数据。
+  const agentPollInFlightRef = React.useMemo(() => ({ current: false }), [requestScope]);
+  const agentPollQueuedRef = React.useMemo(() => ({ current: false }), [requestScope]);
   // 拖拽协议（模块作用域函数）在 React 之外执行 → 结果回显走这个注册出口
   apNoticeSink = setMsg;
-  React.useEffect(() => () => { if (apNoticeSink === setMsg) apNoticeSink = null; }, []);
+  React.useEffect(() => () => { if (apNoticeSink === setMsg) apNoticeSink = null; }, [setMsg]);
 
   const load = React.useCallback(() => {
-    if (!workspace) return;
-    fetch("/api/dsh-graph-autopilot/state?workspace=" + encodeURIComponent(workspace), { credentials: "same-origin" })
+    if (!workspace || !requestScope.isCurrent()) return;
+    if (loadInFlightRef.current) {
+      loadQueuedRef.current = true;
+      return;
+    }
+    loadInFlightRef.current = true;
+    loadQueuedRef.current = false;
+    const isLatest = requestScope.beginRead();
+    const requests = [];
+    requests.push(fetch("/api/dsh-graph-autopilot/state?workspace=" + encodeURIComponent(workspace), { credentials: "same-origin" })
       .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
+      .then((d) => { if (!isLatest()) return;
         if (!d || !d.ok) return;
         setSt(d);
         setGoalText(d.state?.globalGoal?.text ?? "");
         setPromptText(d.state?.globalPrompt ?? "");
       })
-      .catch(() => {});
-    fetch("/api/dsh-graph/board?workspace=" + encodeURIComponent(workspace), { credentials: "same-origin" })
+      .catch(() => {}));
+    requests.push(fetch("/api/dsh-graph?workspace=" + encodeURIComponent(workspace), { credentials: "same-origin" })
       .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
+      .then((d) => { if (!isLatest()) return;
         if (!d) return;
         const vs = [];
         try { for (const v of (d.versions ?? [])) vs.push(v?.name ?? v?.id ?? v); } catch { /* 形状防御 */ }
         setVersions(vs.filter((x) => typeof x === "string" && x));
       })
-      .catch(() => {});
+      .catch(() => {}));
     // [v0.18] 推荐管理员状态 + 协作频道
-    fetch("/api/dsh-graph-autopilot/manager", {
+    requests.push(fetch("/api/dsh-graph-autopilot/manager", {
       method: "POST", credentials: "same-origin",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ workspace, action: "get" }),
     })
       .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
+      .then((d) => { if (!isLatest()) return;
         if (!d?.ok) return;
         setMgr(d);
         setMgrPrompt(d.managerPrompt ?? d.defaultPrompt ?? "");
       })
-      .catch(() => {});
-    fetch("/api/dsh-graph-autopilot/manager", {
+      .catch(() => {}));
+    requests.push(fetch("/api/dsh-graph-autopilot/manager", {
       method: "POST", credentials: "same-origin",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ workspace, action: "lane-prompt-get" }),
     })
       .then((r) => (r.ok ? r.json() : null))
-      .then((d) => { if (d?.ok) setLanePrompts(d.lanePrompts ?? {}); })
-      .catch(() => {});
-    fetch("/api/dsh-graph-autopilot/collab", {
+      .then((d) => { if (!isLatest()) return; if (d?.ok) setLanePrompts(d.lanePrompts ?? {}); })
+      .catch(() => {}));
+    requests.push(fetch("/api/dsh-graph-autopilot/collab", {
       method: "POST", credentials: "same-origin",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ workspace, action: "list", limit: 30 }),
+      body: JSON.stringify({ workspace, action: "list", limit: 50, team: collabTeam || null }),
     })
       .then((r) => (r.ok ? r.json() : null))
-      .then((d) => { if (d?.ok) setCollab({ messages: d.messages ?? [], claims: d.claims ?? [] }); })
-      .catch(() => {});
+      .then((d) => { if (!isLatest()) return; if (d?.ok) setCollab({ messages: d.messages ?? [], claims: d.claims ?? [], teams: d.teams ?? [] }); })
+      .catch(() => {}));
+    Promise.allSettled(requests).finally(() => {
+      if (!requestScope.isCurrent()) return;
+      loadInFlightRef.current = false;
+      if (loadQueuedRef.current) {
+        loadQueuedRef.current = false;
+        setTimeout(() => load(), 0);
+      }
+    });
+  }, [workspace]);
+
+  React.useEffect(() => {
+    if (!workspace) { setTokenRate(null); setRecentAgents([]); return undefined; }
+    let alive = true;
+    const pollAgents = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (agentPollInFlightRef.current) {
+        agentPollQueuedRef.current = true;
+        return;
+      }
+      agentPollInFlightRef.current = true;
+      agentPollQueuedRef.current = false;
+      fetch("/api/dsh-graph/agents?workspace=" + encodeURIComponent(workspace), { credentials: "same-origin" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (!alive || !d?.ok || !Array.isArray(d.agents)) return;
+          const now = Date.now();
+          let sumRate = 0;
+          let activeCount = 0;
+          const newSamples = new Map();
+          for (const a of d.agents) {
+            if (!a || !a.child_id) continue;
+            if (a.live === "running") activeCount++;
+            const key = `${a.parent_session_id}:${a.child_id}:${a.attempt}`;
+            const output = [a.out_tokens, a.output_tokens, a.outputTokens, a.completion_tokens].find((v) => typeof v === "number" && Number.isFinite(v) && v >= 0);
+            const count = output ?? (typeof a.tokens === "number" && Number.isFinite(a.tokens) && a.tokens >= 0 ? a.tokens : null);
+            if (count != null && a.live === "running") {
+              const prev = agentSamplesRef.current.get(key);
+              if (prev && now > prev.at && count >= prev.count) {
+                const elapsed = (now - prev.at) / 1000;
+                if (elapsed >= 1 && elapsed <= 60) {
+                  sumRate += (count - prev.count) / elapsed;
+                }
+              }
+              newSamples.set(key, { count, at: now });
+            }
+          }
+          agentSamplesRef.current = newSamples;
+          setTokenRate(activeCount > 0 ? sumRate : null);
+          setRecentAgents(d.agents.slice(0, 16));
+        })
+        .catch(() => {})
+        .finally(() => {
+          agentPollInFlightRef.current = false;
+          if (alive && agentPollQueuedRef.current) {
+            agentPollQueuedRef.current = false;
+            setTimeout(pollAgents, 0);
+          }
+        });
+    };
+    pollAgents();
+    const timer = setInterval(pollAgents, 6000);
+    return () => {
+      alive = false;
+      agentPollQueuedRef.current = false;
+      clearInterval(timer);
+    };
   }, [workspace]);
 
   React.useEffect(() => { load(); }, [load]);
@@ -256,6 +375,33 @@ function AutopilotPanel(props) {
   }, [load]);
 
   const running = !!(st?.runner && !st.runner.paused);
+  // i18n-keep(category-a)：主管运行态直接来自 state.supervisor_runtime，不把已写入配置误显示成在线。
+  const supervisorRuntime = st?.supervisor_runtime ?? null;
+  // 收尾/强停是比旧主管会话更高优先级的运行态。否则 DSH 重启后残留
+  // supervisor_session 会继续显示“在线”，用户会误以为任务仍会自动推进。
+  const shutdownPhase = st?.scheduler?.shutdown?.phase ?? null;
+  const supervisorStatus = shutdownPhase === "draining"
+    ? "draining"
+    : shutdownPhase === "forcing"
+      ? "forcing"
+      : shutdownPhase === "forced" || shutdownPhase === "stopped"
+        ? "stopped"
+        : supervisorRuntime?.status ?? (st?.supervisor_session ? "unknown" : "unconfigured");
+  // i18n-keep(category-a)：收尾/强停状态文案属于托管控制区的产品固定中文。
+  const supervisorLabel = supervisorStatus === "draining"
+    ? "主管收尾中"
+    : supervisorStatus === "forcing"
+      ? "主管强停中"
+      : supervisorStatus === "stopped"
+        ? "主管已停止"
+        : supervisorStatus === "live"
+    ? "GRAPH主管在线"
+    : supervisorStatus === "stale-recoverable"
+      ? "主管待恢复"
+      : supervisorStatus === "offline"
+        ? "主管离线"
+        // i18n-keep(category-a)：主管未配置与已接管是控制区固定中文状态。
+        : st?.supervisor_session ? "GRAPH主管已接管" : "主管未配置";
   // [v0.34] 问题 5（前半）轮询修复：原实现**只在 running 时**开 4s 轮询 ⇒ 空闲/暂停时面板完全不
   // 自我更新（归档、交付、恢复、别的窗口/主管会话改数据都看不见，必须手动刷新才出现）。
   // 现在改成两档，依据是「数据变化只会来自人/管理 AI 的离散动作，不需要 4s 级实时」：
@@ -326,6 +472,7 @@ function AutopilotPanel(props) {
       .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
       .then(({ ok, d }) => {
         // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
+        // i18n-keep(category-a)：模板保存失败提示。
         if (!ok) setMsg("❌ " + (d?.error ?? "保存失败"));
         else setMgr((m) => ({ ...(m ?? {}), ...d }));
         return d;
@@ -382,82 +529,16 @@ function AutopilotPanel(props) {
       .finally(() => { setBusy(""); load(); });
   };
 
-  // [v0.34] 问题 5：归档行动作——统一的「写成功后广播」路径。
-  // 真实原因（同步修复的一部分）：面板内的写操作此前只调本地 load()，**没有** dispatch 既有约定
-  // 事件 "autopilot:adopted" ⇒ 看板（kanban.js 监听该事件并 forceFreshRef+load）与其它底部行
-  // 都不知道数据变了；只有面板自己刷新。归档动作尤其明显（用户报「点击任务归档后要实时刷新出现」）。
-  // 这里统一：成功 → 先广播（看板强制刷新），再本地 load()。
+  // [v0.34] 面板写操作统一走「先广播、再本地 load」：看板（kanban.js）监听
+  // autopilot:adopted / autopilot:trash-changed 并强制刷新，只调 setState 不会让别处重绘。
   const apBroadcast = () => {
     try {
       window.dispatchEvent(new CustomEvent("autopilot:trash-changed"));
       window.dispatchEvent(new CustomEvent("autopilot:adopted", { detail: { panel: true } }));
     } catch { /* 极早期环境忽略 */ }
   };
-  /** [v0.34] 面板内归档某已交付目标（原内联 post("archive") 的显式版本：带广播） */
-  const archiveFromPanel = (goalId) => {
-    if (!goalId || busy) return;
-    setBusy("archive:" + goalId);
-    fetch("/api/dsh-graph-autopilot/archive", {
-      method: "POST", credentials: "same-origin",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ workspace, goal: goalId }),
-    })
-      .then((r) => r.json().then((d) => ({ ok: r.ok, d })).catch(() => ({ ok: r.ok, d: {} })))
-      .then(({ ok, d }) => {
-        // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-        if (!ok || !d?.ok) { setMsg("❌ 归档失败：" + (d?.error ?? "未知错误")); return; }
-        setMsg("🗄 已归档：" + goalId);
-        apBroadcast();
-        load();
-      })
-      .catch((e) => setMsg("❌ " + (e?.message ?? "网络错误")))
-      .finally(() => setBusy(""));
-  };
-  /**
-   * [v0.34] 问题 5：面板「🗄 归档」行 + 回收站行的「→ 草稿」一键回草稿。
-   * 后端契约：POST /api/dsh-graph-autopilot/trash {action:"to-draft", goal, force:true}。
-   * force 的语义是「普通 moveGoal 被拒时才启用带附件迁移」，因此**先带 force 请求**即可：
-   * 后端在无附件时走普通路径（与旧行为一致），有附件时自动落到 force 路径。
-   * 兼容：若该端点尚未支持 force（旧后端），普通路径失败时回退调用
-   * /api/dsh-graph/move-to-draft {force:true}（既有路由，语义等价，保证按钮一键到底）。
-   */
-  const toDraftFromPanel = (goalId) => {
-    if (!goalId || busy) return;
-    setBusy("to-draft:" + goalId);
-    setMsg("");
-    fetch("/api/dsh-graph-autopilot/trash", {
-      method: "POST", credentials: "same-origin",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ workspace, action: "to-draft", goal: goalId, force: true }),
-    })
-      .then((r) => r.json().then((d) => ({ ok: r.ok, d })).catch(() => ({ ok: r.ok, d: {} })))
-      .then(({ ok, d }) => {
-        if (ok && d?.ok) {
-          // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-          setMsg("✅ 已回到草稿：" + goalId);
-          apBroadcast();
-          load();
-          return null;
-        }
-        // 回退：走既有的 /api/dsh-graph/move-to-draft（force:true）
-        return fetch("/api/dsh-graph/move-to-draft", {
-          method: "POST", credentials: "same-origin",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ workspace, goal: goalId, force: true }),
-        })
-          .then((r) => r.json().then((d2) => ({ ok: r.ok, d2 })).catch(() => ({ ok: r.ok, d2: {} })))
-          .then(({ ok: ok2, d2 }) => {
-            // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-            if (!ok2 || !d2?.ok) { setMsg("❌ → 草稿失败：" + (d2?.error ?? d?.error ?? "未知错误")); return null; }
-            setMsg("✅ 已回到草稿：" + goalId);
-            apBroadcast();
-            load();
-            return null;
-          });
-      })
-      .catch((e) => setMsg("❌ " + (e?.message ?? "网络错误")))
-      .finally(() => setBusy(""));
-  };
+  // [v0.57] archiveFromPanel / toDraftFromPanel 已随「✅ 已交付，待归档」行一起删除
+  // （该行是它们唯一的调用点）。归档改走目标详情弹窗，移回草稿改走主对话的 trash_to_draft。
 
   return h("div", {
     "data-autopilot-panel": "",
@@ -483,19 +564,152 @@ function AutopilotPanel(props) {
           h("input", {
             type: "checkbox", checked: !!mgr?.steward?.enabled,
             title: "全局托管：自动扫描/采纳/起跑并处理阻塞，持续不停（勾选即生效）",
-            onChange: (e) => mgrSet({ steward: { enabled: e.target.checked } }),
+            disabled: st?.scheduler?.shutdown?.phase === "forcing" || st?.scheduler?.shutdown?.finalizing === true,
+            onChange: (e) => e.target.checked ? mgrSet({ steward: { enabled: true }, advanceMode: false }) : post("manager", { action: "shutdown" }).then(load),
           }),
-          "全局托管（自动扫描/采纳/起跑，持续不停）",
+          "全局托管",
         ),
         h("label", { style: { display: "inline-flex", gap: 6, alignItems: "center", fontWeight: 600, cursor: "pointer" } },
           h("input", {
             type: "checkbox", checked: !!mgr?.advanceMode,
             // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
             title: "目标推进：不加新任务，把非草稿任务全部推到交付（勾选即生效）",
-            onChange: (e) => mgrSet({ advanceMode: e.target.checked }),
+            disabled: st?.scheduler?.shutdown?.phase === "forcing" || st?.scheduler?.shutdown?.finalizing === true,
+            onChange: (e) => e.target.checked ? mgrSet({ advanceMode: true, steward: { enabled: false } }) : post("manager", { action: "shutdown" }).then(load),
           }),
-          "目标推进（不加新任务，推进到全部交付）",
+          "目标推进",
         ),
+      ),
+      h("div", { style: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", color: "rgba(235,240,250,.86)", fontSize: 11 } },
+        (() => {
+          const currentLimit = st?.state?.concurrencyLimit ?? st?.scheduler?.limit ?? 6;
+          // i18n-keep(category-a)：共享并发设置控件的中文说明按产品约定保留。
+          return h("label", {
+            style: { ...chip, display: "inline-flex", alignItems: "center", gap: 5, background: "rgba(35,48,74,.72)", border: "1px solid rgba(120,165,255,.28)" },
+            title: "设置 Graph 托管子任务及其后代的共享执行槽位（1–16）；普通对话和普通子代理不受此限制。",
+          },
+            `执行中 ${st?.scheduler?.active ?? 0}/`,
+            h("input", {
+              type: "number", min: 1, max: 16, step: 1, value: currentLimit,
+              "aria-label": "Graph 托管并发上限",
+              style: { width: 38, padding: "1px 3px", borderRadius: 4, border: "1px solid rgba(160,190,255,.45)", background: "rgba(10,18,35,.55)", color: "inherit", font: "inherit", textAlign: "center" },
+              onChange: (e) => {
+                const value = Number(e.target.value);
+                if (Number.isInteger(value) && value >= 1 && value <= 16 && value !== currentLimit) post("manager", { action: "set", concurrencyLimit: value }).then(load);
+              },
+            }),
+          );
+        })(),
+        // i18n-keep(category-a)：全局API排队与错峰状态。
+        st?.scheduler?.apiQueue && h("span", {
+          style: { ...chip, whiteSpace: "normal", maxWidth: "100%", overflowWrap: "anywhere", ...(st.scheduler.apiQueue.longestResponseWaitMs >= 60000 ? { color: "#ffd28a", background: "rgba(170,110,20,.24)" } : {}) },
+          title: apApiQueueStatus(st.scheduler.apiQueue).title,
+        }, apApiQueueStatus(st.scheduler.apiQueue).label),
+        h("span", {
+          style: {
+            ...chip,
+            color: tokenRate != null && tokenRate > 0 ? "#6ee7c0" : "#bdc9da",
+            background: tokenRate != null && tokenRate > 0 ? "rgba(40,130,75,.22)" : "rgba(35,48,74,.72)",
+            border: "1px solid " + (tokenRate != null && tokenRate > 0 ? "rgba(110,231,192,.35)" : "rgba(120,165,255,.28)"),
+            fontVariantNumeric: "tabular-nums",
+          },
+          // i18n-keep(category-a)：Token 吞吐速度提示文案按要求直接使用中文。
+          title: "工作区当前实时 Token 吞吐速度（执行中子代理累计 tok/s）",
+        }, tokenRate != null && tokenRate > 0 ? `⚡ ${tokenRate.toFixed(1)} tok/s` : "Token 速度：—"),
+        // i18n-keep(category-a)：主管身份沿用托管控制区中文口径，不新增词条。
+        st?.supervisor_session && h("span", {
+          style: {
+            ...chip,
+            color: supervisorStatus === "live" ? "#b9f0c8" : supervisorStatus === "stale-recoverable" ? "#ffd28a" : "#ffb2a8",
+            background: supervisorStatus === "live" ? "rgba(40,130,75,.22)" : supervisorStatus === "stale-recoverable" ? "rgba(170,110,20,.24)" : "rgba(150,45,35,.25)",
+          },
+          title: supervisorRuntime?.recovery_available
+            ? `主管会话：${st.supervisor_session}（检测到同工作区存活会话，下一次唤起会自动恢复）`
+            : `主管会话：${st.supervisor_session}`,
+        }, supervisorLabel),
+        // i18n-keep(category-a)：主管恢复入口沿用托管控制区中文口径，不新增词条。
+        supervisorStatus === "stale-recoverable" && h("button", {
+          style: { ...btn, fontSize: 11, padding: "2px 7px", color: "#ffe0a0", borderColor: "rgba(255,190,110,.5)" },
+          disabled: !!busy,
+          title: "使用同一工作区的存活主会话恢复主管，不会重复派发已有执行目标",
+          onClick: () => post("manager", { action: "run" }).then(load),
+        }, busy === "manager" ? "…" : "↻ 恢复主管"),
+        // i18n-keep(category-a)：排队原因悬停提示沿用托管控制区中文口径，不新增词条。
+        h("span", {
+          style: chip,
+          title: (st?.scheduler?.queuedLaneDetails ?? []).length
+            ? (st.scheduler.queuedLaneDetails ?? []).map((x) => `${x.version}：${x.reason || "等待"}${x.queuedAt ? `（${x.queuedAt}）` : ""}`).join("\n")
+            : "暂无排队泳道",
+        }, `排队 ${st?.scheduler?.queued ?? 0}`),
+        // i18n-keep(category-a)：审核冷却只限制重复唤起，不表示主管正在运行。
+        st?.scheduler?.recommendationReview && h("span", {
+          style: { ...chip, color: "#ffd28a", background: "rgba(170,110,20,.24)" },
+          title: st.scheduler.recommendationReview.status === "waiting"
+            ? `同一批推荐已尝试 ${st.scheduler.recommendationReview.attempts} 次；下次可重新审核：${new Date(st.scheduler.recommendationReview.retryAt).toLocaleString()}。已有任务仍可继续；暂停或收尾时以实际运行状态为准。`
+            : "当前推荐尚未通过主管筛选，将由后续托管轮次处理；已有任务仍可继续。",
+          role: "status",
+        }, st.scheduler.recommendationReview.status === "waiting"
+          ? `推荐审核等待 ${st.scheduler.recommendationReview.count}`
+          : `推荐待审核 ${st.scheduler.recommendationReview.count}`),
+        // i18n-keep(category-a)：阻塞守卫状态直接显示中文，避免主管只在后台事件里提示重规划。
+        (st?.scheduler?.blockerGuard?.repeatCount ?? 0) > 0 && h("span", {
+          style: {
+            ...chip,
+            color: st.scheduler.blockerGuard.retrySuppressed ? "#ffb2a8" : st.scheduler.blockerGuard.replanRequired ? "#ffd28a" : "#f1d38a",
+            background: st.scheduler.blockerGuard.retrySuppressed ? "rgba(150,45,35,.25)" : "rgba(170,110,20,.24)",
+            border: "1px solid rgba(255,190,110,.35)",
+          },
+          title: st.scheduler.blockerGuard.retrySuppressed
+            ? "同一阻塞已超过重试预算，重复唤起已抑制；等待主管重新规划或补齐阻塞条件"
+            : st.scheduler.blockerGuard.replanRequired
+              ? "同一阻塞已连续出现 3 次，主管下一轮必须重新规划"
+              : "同一阻塞正在累计；主管会在连续 3 次后重新规划",
+        // i18n-keep(category-a)：阻塞状态短标签沿用控制区中文口径。
+        }, st.scheduler.blockerGuard.retrySuppressed
+          ? `阻塞重试已抑制 ×${st.scheduler.blockerGuard.repeatCount}`
+          : st.scheduler.blockerGuard.replanRequired
+            ? "需要重新规划"
+            : `阻塞重复 ×${st.scheduler.blockerGuard.repeatCount}`),
+        // i18n-keep(category-a)：托管指令状态沿用控制区中文口径，不新增词条。
+        (st?.scheduler?.instructions?.actionable ?? st?.scheduler?.instructions?.queued ?? 0) > 0 && h("span", { style: { ...chip, color: "#ffd28a", background: "rgba(170,110,20,.24)" }, title: `符合当前推进范围，仍需子代理确认送达。全部待投递 ${st.scheduler.instructions.queued}；${st.scheduler.instructions.lastError || "等待真实投递回执"}` }, `指令待投递 ${st.scheduler.instructions.actionable ?? st.scheduler.instructions.queued}`),
+        // i18n-keep(category-a)：暂缓指令保留原始记录，按目标状态和收尾范围解释等待。
+        (st?.scheduler?.instructions?.held ?? 0) > 0 && h("span", { style: { ...chip, color: "#b9c5d8", background: "rgba(110,125,150,.16)" }, title: `指令保留待主管核对，未确认或删除。已交付目标 ${st.scheduler.instructions.reasons?.delivered ?? 0}；草稿 ${st.scheduler.instructions.reasons?.draft ?? 0}；收尾范围外 ${st.scheduler.instructions.reasons?.outside_shutdown ?? 0}；原文缺失 ${st.scheduler.instructions.reasons?.missing_text ?? 0}；目标待读取 ${st.scheduler.instructions.reasons?.unknown ?? 0}。全部待投递中阻塞目标 ${st.scheduler.instructions.byGoalStatus?.blocked ?? 0}` }, `暂缓指令 ${st.scheduler.instructions.held}`),
+        // i18n-keep(category-a)：托管指令状态沿用控制区中文口径，不新增词条。
+        (st?.scheduler?.instructions?.delivered ?? 0) > 0 && h("span", { style: { ...chip, color: "#9fe3b1", background: "rgba(40,130,75,.22)" } }, `指令已送达 ${st.scheduler.instructions.delivered}`),
+        // i18n-keep(category-a)：主管恢复错误直接显示在托管控制区，避免只存在于事件流里。
+        (st?.scheduler?.errorCount ?? 0) > 0 && h("span", {
+          style: { ...chip, color: "#ffb2a8", background: "rgba(150,45,35,.25)", border: "1px solid rgba(255,130,115,.35)" },
+          title: (st.scheduler.errors ?? []).map((x) => `${x.event}：${x.error}${x.count > 1 ? ` ×${x.count}` : ""}${x.at ? `（${x.at}）` : ""}`).join("\n"),
+        }, `恢复错误 ${st.scheduler.errorCount}`),
+        (st?.scheduler?.errorCount ?? 0) > 0 && h("button", {
+          style: { ...btn, fontSize: 11, padding: "2px 7px", color: "#ffd0c8", borderColor: "rgba(255,130,115,.5)" },
+          disabled: !!busy,
+          title: "重新唤起主管；不会重复派发已有执行目标",
+          onClick: () => post("manager", { action: "run" }).then(load),
+        }, busy === "manager" ? "…" : "↻ 重试主管"),
+        // i18n-keep(category-a)：暂停/恢复按钮沿用控制区中文口径，不新增词条。
+        st?.scheduler?.paused && !st?.scheduler?.shutdown && h("span", { style: { ...chip, color: "#ffd28a", background: "rgba(170,110,20,.24)" } }, "⏸ 已暂停新派发"),
+        // i18n-keep(category-a)：暂停/恢复按钮沿用控制区中文口径，不新增词条。
+        // i18n-keep(category-a)：托管状态区的暂停/恢复文案按产品约定直接显示中文。
+        !st?.scheduler?.shutdown && h("button", { style: { ...btn, fontSize: 11, padding: "2px 7px" }, title: "暂停或恢复新任务派发；已有任务继续收尾", onClick: () => mgrSet({ schedulerPaused: !(st?.scheduler?.paused === true) }) }, st?.scheduler?.paused ? "▶ 恢复派发" : "⏸ 暂停派发"),
+        // i18n-keep(category-a)：区分收尾、已停止和取消失败，不能把请求受理显示为完成。
+        st?.scheduler?.shutdown && h("span", {
+          style: { ...chip, color: st.scheduler.shutdown.error ? "#ffb2a8" : "#ffd28a", whiteSpace: "normal", overflowWrap: "anywhere" },
+          title: [st.scheduler.shutdown.error, ...(st.scheduler.shutdown.goals ?? []).filter(x => x.status !== "delivered").map(x => `${x.id}：${x.reason || x.status}`)].filter(Boolean).join("\n"),
+          role: "status",
+        }, st.scheduler.shutdown.phase === "draining" ? `收尾中 · ${st.scheduler.shutdown.finalizing ? "释放子代理" : `剩余 ${st.scheduler.shutdown.remaining} 项（停止新派发）`}${st.scheduler.shutdown.error ? " · 等待处理" : ""}`
+          : st.scheduler.shutdown.phase === "forcing" ? "强制停止中 · 尚未确认全部释放"
+          : st.scheduler.shutdown.phase === "forced" ? "已强制停止" : "已完成收尾并停止"),
+        // i18n-keep(category-a)：普通停止保护在途工作，强制停止是独立且明确的操作。
+        !st?.scheduler?.shutdown && h("button", { style: { ...btn, fontSize: 11, padding: "2px 7px" }, disabled: !!busy, title: "停止新派发；在途任务继续评审、合并和验证，完成后关闭", onClick: () => post("manager", { action: "shutdown" }).then(load) }, "收尾后停止"),
+        // i18n-keep(category-a)：只取消当前工作区Graph任务和子代理，不影响其他工作区或主对话。
+        h("button", { style: { ...btn, fontSize: 11, padding: "2px 7px", color: "#ffb2a8", borderColor: "rgba(255,130,115,.5)", maxWidth: "100%", whiteSpace: "normal", overflowWrap: "anywhere" }, disabled: !!busy, title: "立即取消当前工作区所有Graph任务及其子代理，未完成的工作保留记录", onClick: () => post("manager", { action: "force_stop" }).then(load) }, st?.scheduler?.shutdown?.phase === "forcing" ? "重试强制停止" : "强制停止全部任务和子代理"),
+      ),
+      // i18n-keep(category-a)：托管策略与预算状态在此直接显示中文，沿用面板既有中文控制区。
+      h("div", { style: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 11, opacity: 0.86 } },
+        h("span", { style: chip }, `策略 ${mgr?.orchestrationMode === "throughput" ? "吞吐" : mgr?.orchestrationMode === "quality" ? "质量" : "平衡"}`),
+        h("span", { style: chip }, `自动采纳上限 ${mgr?.tokenPolicy?.maxAutoAdopt ?? 16}`),
+        h("span", { style: chip }, mgr?.tokenPolicy?.perWindowBudget ? `本窗口 ${mgr.tokenPolicy.perWindowBudget.toLocaleString()} tokens` : "本窗口不限额"),
       ),
       // [v0.34] 问题 4（后半）：两条托管说明（🌐 全局托管：… / 🌐 目标推进：…）按要求**删除**——
       // 用户嫌啰嗦。两个 checkbox 的 title 悬停说明保留（上一行 h("input", { title: ... }) 原样未动）。
@@ -592,7 +806,7 @@ function AutopilotPanel(props) {
         key: i,
         draggable: true,
         title: "拖到泳道即建目标；松手即采纳",
-        onDragStart: (e) => { try { e.dataTransfer.setData("text/plain", "autopilot-rec:" + (i + 1)); e.dataTransfer.effectAllowed = "copy"; } catch { /* 旧引擎 */ } apDragStart("rec", i + 1); },
+        onDragStart: (e) => { try { e.dataTransfer.setData("text/plain", "autopilot-rec:" + (i + 1)); e.dataTransfer.effectAllowed = "copy"; } catch { /* 旧引擎 */ } apDragStart("rec", i + 1, workspace); },
         onDragEnd: () => apDragEnd(),
         style: {
           background: "var(--dsw-alias-bg-card, rgba(24,26,32,.85))", borderRadius: 8, padding: "8px 10px",
@@ -637,35 +851,14 @@ function AutopilotPanel(props) {
         h("span", { style: chip }, st?.state?.autoPreset ? "自动选预设：开" : "自动选预设：关"),
       ),
     ),
-    // —— [v0.29] 执行状态细字行 + 评审下拉**整体删除**（问题 3）——
-    // 评审模式已在看板设置里；跑动状态由泳道行头的 ▶/■ 表达。这里不再保留任何细字行或孤立文案
-    // （不能只留空行/「▶ 当前未在运行」孤立提示）。
-    // —— 归档行 ——
-    // [v0.34] 问题 5（问题 4 后半同源）：每一项（待归档的已交付目标）都带「→ 草稿」一键回草稿按钮。
-    // 后端契约：POST /api/dsh-graph-autopilot/trash {action:"to-draft", goal, force:true}；
-    // force 由后端在「普通路径被拒」时使用（带 cards/attempts 附件也能以目录形态落进草稿）。
-    // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）；
-    // 本文件的「→ 草稿」只出现在这一行与回收站条目卡（回收站卡是既有实现，非任务台卡片）。
-    h("div", { style: { display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" } },
-      h("strong", { style: { flexShrink: 0 } }, "🗄 归档"),
-      (st?.delivered ?? []).map((g) => h("span", { key: g.id, style: { display: "inline-flex", gap: 4, alignItems: "center" } },
-        h("span", { style: chip }, g.id + " " + g.title),
-        // [v0.34] 问题 5：一键回到草稿（带 force：有附件也能回；先普通路径、失败自动升级 force）
-        h("button", {
-          style: btn, disabled: !!busy,
-          // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-          title: "一键回到草稿：把该目标直接暂存进「草稿」泳道（带卡片/执行记录附件时自动改用 force 路径）",
-          onClick: () => toDraftFromPanel(g.id),
-        }, busy === "to-draft:" + g.id ? "…" : "→ 草稿"),
-        h("button", { style: btn, disabled: !!busy, title: "归档该已交付目标", onClick: () => archiveFromPanel(g.id) }, busy === "archive:" + g.id ? "…" : "归档"),
-      )),
-      // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-      (st?.delivered ?? []).length === 0 && h("span", { style: { opacity: 0.6 } }, "暂无待归档的已交付目标"),
-      (st?.archived ?? []).length > 0 && h("button", { style: btn, onClick: () => setShowArch(!showArch) }, `已归档 ${st.archived.length}`),
-    ),
-    showArch && h("div", { style: { display: "flex", flexDirection: "column", gap: 2, padding: "2px 0 0 14px", opacity: 0.8 } },
-      (st?.archived ?? []).map((g, i) => h("span", { key: i, style: chip }, `${g.id} ${g.title} · ${g.from}`)),
-    ),
+    // —— [v0.57] 面板「✅ 已交付，待归档」整行删除（用户：「现在先移除这条」）——
+    // 该行的数据源是 listDelivered()（status=delivered 且未归档），这些目标在看板的「交付」列
+    // 本来就有卡片，同屏再列一份属于重复。删掉后各动作仍可达：
+    //   · 归档    → 目标详情弹窗的「归档」按钮（canArchive 含 delivered，走 /api/dsh-graph/archive）
+    //   · 移回草稿 → 主对话的 graph_ap_control {action:"trash_to_draft"}（supervisor 代劳）
+    // ⚠️ 注意：看板卡片右下角的「→ 草稿」早在 v0.37 就被用户要求撤掉了（嫌占位、易误触），
+    // 所以删掉本行后，**界面上的「移回草稿」入口只剩下「📥 归档」行里的归档卡**；
+    // 已交付但未归档的目标要回草稿，目前得走主对话。若用户日后要补图形入口，加回本行或给交付列卡片加动作。
     // [v0.27] 「⚙ 高级」（无提示模式 + 按泳道选模型）已整体迁至看板设置（问题 16/23）；
     // noHints/laneDraft 状态与相关 setter 随块删除，apApplyNoHints/apNoHintsOn/apHint 机制函数保留。
     // —— [v0.29] 🌐 托管 / 目标推进（面板开关行）已提到面板最上面并包进显眼容器（问题 4）；
@@ -716,10 +909,10 @@ function AutopilotPanel(props) {
       ),
     ),
     // —— [v0.19] 泳道职责提示词（每条泳道/固定分组可单独设置，派发时告知执行子代理）——
-    h("div", { style: { display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" } },
-      h("strong", { style: { flexShrink: 0 } }, "🏷 泳道职责"),
+    h("div", { style: { display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0, maxWidth: "100%" } },
+      h("strong", { style: { flex: "0 0 auto" } }, "🏷 泳道职责"),
       h("select", {
-        style: { ...input, flex: "0 0 auto", minWidth: 150 },
+        style: { ...input, flex: "0 1 190px", width: 190, minWidth: 130, maxWidth: "min(190px, 100%)", boxSizing: "border-box" },
         value: laneSel,
         onChange: (e) => { const v = e.target.value; setLaneSel(v); setLaneText(lanePrompts[v] ?? ""); setLaneOpen(true); },
       },
@@ -730,11 +923,11 @@ function AutopilotPanel(props) {
         h("option", { value: "backlog" }, "草稿"),
         h("option", { value: "*" }, "全部泳道（通配）"),
       ),
-      laneSel && h("span", { style: chip }, lanePrompts[laneSel] ? "已设置" : "未设置"),
-      h("span", { style: { opacity: 0.6, fontSize: 11 } }, "告诉 AI 这条泳道是干什么的（如：后端=服务端接口与数据；部署测试=发版与冒烟）"),
+      laneSel && h("span", { style: { ...chip, flex: "0 0 auto" } }, lanePrompts[laneSel] ? "已设置" : "未设置"),
+      h("span", { style: { opacity: 0.6, fontSize: 11, flex: "1 1 180px", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, title: "告诉 AI 这条泳道是干什么的（如：后端=服务端接口与数据；部署测试=发版与冒烟）" }, "告诉 AI 这条泳道是干什么的（如：后端=服务端接口与数据；部署测试=发版与冒烟）"),
       laneSel && h("button", { style: btn, onClick: () => setLaneOpen(!laneOpen) }, laneOpen ? "收起" : "编辑提示词"),
     ),
-    laneOpen && laneSel && h("div", { style: { display: "flex", flexDirection: "column", gap: 4, padding: "0 0 0 14px" } },
+    laneOpen && laneSel && h("div", { style: { display: "flex", flexDirection: "column", gap: 4, padding: "0 0 0 14px", minWidth: 0, maxWidth: "100%", boxSizing: "border-box" } },
       h("textarea", {
         style: { ...input, minWidth: 0, height: 64, resize: "vertical", fontFamily: "inherit" },
         value: laneText,
@@ -764,20 +957,104 @@ function AutopilotPanel(props) {
       h("button", { style: btn, onClick: () => setCollabOpen(!collabOpen) }, collabOpen ? "收起频道" : "打开频道"),
       h("button", { style: btn, disabled: !!busy, onClick: () => load() }, "刷新"),
     ),
-    collabOpen && h("div", { style: { display: "flex", flexDirection: "column", gap: 4, padding: "0 0 0 14px", maxHeight: 180, overflow: "auto" } },
-      (collab.messages ?? []).slice(-15).map((m, i) => h("div", { key: i, style: { fontSize: 11, opacity: 0.85 } },
-        `${String(m.at ?? "").slice(11, 19)} ${m.actor}${m.goal ? " @" + m.goal : ""}${m.kind === "release" ? "（释放）" : ""}：${m.text || (m.claims ?? []).join("、")}`)),
-      (collab.messages ?? []).length === 0 && h("div", { style: { fontSize: 11, opacity: 0.6 } }, "暂无消息。执行子代理开工时会在此声明要改的文件；你也可以发指令给它们。"),
-      h("div", { style: { display: "flex", gap: 6, alignItems: "center" } },
-        h("input", { style: { ...input, flex: 1 }, placeholder: "给执行子代理发消息（如：优先改 src/a.ts，勿动 b.ts）", value: collabText, onChange: (e) => setCollabText(e.target.value) }),
-        h("button", {
-          style: btnPrimary, disabled: !!busy || !collabText.trim(),
-          onClick: () => post("collab", { action: "post", text: collabText, actor: "human:gui" }).then((d) => { if (d?.ok) { setCollabText(""); load(); } }),
-        // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-        }, "发送"),
+    // i18n-keep(category-a)：协作频道的中文状态、占位和指令说明沿用既有中文交互约定。
+    collabOpen && h("div", { style: { display: "flex", flexDirection: "column", gap: 4, padding: "0 0 0 14px", maxHeight: 200, overflow: "auto" } },
+        h("select", {
+          style: input,
+          value: collabTeam,
+          onChange: (e) => {
+            const next = e.target.value;
+            setCollabTeam(next);
+            post("collab", { action: "list", limit: 50, team: next || null }).then((d) => {
+              if (d?.ok) setCollab({ messages: d.messages ?? [], claims: d.claims ?? [], teams: d.teams ?? [] });
+            });
+          },
+        },
+          // i18n-keep(category-a)：协作频道切换选项。
+          h("option", { value: "" }, "工作区主频道"),
+          // i18n-keep(category-a)：主管全景频道。
+          h("option", { value: "*" }, "👁 全部小队（主管全景）"),
+          (collab.teams ?? []).map((team) => h("option", { key: team.id, value: team.id }, "小队：" + (team.name || team.id))),
+        ),
+        (collab.messages ?? []).slice(-15).map((m, i) => h("div", { key: i, style: { fontSize: 11, opacity: 0.85 } },
+          String(m.at ?? "").slice(11, 19) + " " + m.actor + (m.goal ? " @" + m.goal : "") + (m.team ? " [" + m.team + "]" : "") + (m.kind === "release" ? "（释放）" : "") + "：" + (m.text || (m.claims ?? []).join("、")))),
+        (collab.messages ?? []).length === 0 && h("div", { style: { fontSize: 11, opacity: 0.6 } }, "暂无消息。执行子代理开工时会在此声明要改的文件；你也可以发指令给它们。"),
+        h("div", { style: { display: "flex", gap: 6, alignItems: "center" } },
+          h("input", { style: { ...input, flex: 1 }, placeholder: "输入消息或指令（发送=普通广播，引导=队列提醒，打断=重要打断）", value: collabText, onChange: (e) => setCollabText(e.target.value) }),
+          h("button", {
+            style: btnPrimary, disabled: !!busy || !collabText.trim(),
+            title: "普通广播消息，记录在当前频道",
+            onClick: () => post("collab", { action: "post", text: collabText, actor: "human:gui", team: (collabTeam && collabTeam !== "*") ? collabTeam : null }).then((d) => { if (d?.ok) { setCollabText(""); load(); } }),
+          // i18n-keep(category-a)：频道消息发送按钮。
+          }, "💬 发送"),
+          h("button", {
+            style: { ...btn, background: "rgba(60,140,80,.25)", borderColor: "rgba(80,180,100,.5)" },
+            disabled: !!busy || !collabText.trim(),
+            title: "向子代理发送温和引导指令（队列插入）",
+            onClick: () => post("control", { action: "instruction", text: collabText, delivery: "guide", team: (collabTeam && collabTeam !== "*") ? collabTeam : null }).then((d) => {
+              if (d?.ok) { setCollabText(""); setMsg("💡 引导指令已投递"); load(); }
+            }),
+          // i18n-keep(category-a)：引导指令按钮。
+          }, "💡 引导"),
+          h("button", {
+            style: { ...btn, background: "rgba(220,60,60,.25)", borderColor: "rgba(240,80,80,.5)", color: "#ff8b8b" },
+            disabled: !!busy || !collabText.trim(),
+            title: "向子代理发送高优先级打断指令",
+            onClick: () => post("control", { action: "instruction", text: collabText, delivery: "interrupt", team: (collabTeam && collabTeam !== "*") ? collabTeam : null }).then((d) => {
+              if (d?.ok) { setCollabText(""); setMsg("⚡ 重要打断指令已下发"); load(); }
+            }),
+          // i18n-keep(category-a)：打断指令按钮。
+          }, "⚡ 打断"),
+        ),
       ),
-    ),
-    msg && h("div", { style: { color: "#e05a5a" } }, msg),
+      // i18n-keep(category-a)：任务执行板共用面板入口与状态文案。
+      h("div", { style: { display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 2 } },
+        h("strong", { style: { flexShrink: 0 } }, "🛰 执行板"),
+        h("span", { style: chip }, `${recentAgents.filter((a) => a?.live === "running").length} 运行中 · 共 ${recentAgents.length} 个任务`),
+        h("button", { style: btn, onClick: () => setExecBoardOpen(!execBoardOpen) }, execBoardOpen ? "收起执行板" : "并排展示执行板"),
+      ),
+      execBoardOpen && h("div", {
+        style: {
+          display: "flex", flexDirection: "column", gap: 6,
+          padding: "8px 10px", borderRadius: 8,
+          background: "rgba(20,24,32,.75)", border: "1px solid rgba(120,165,255,.25)",
+          maxHeight: 280, overflowY: "auto", fontSize: 11,
+        },
+      },
+        // i18n-keep(category-a)：执行板空态与子代理状态列表。
+        recentAgents.length === 0
+          ? h("div", { style: { opacity: 0.6, padding: "8px 0" } }, "暂无执行子代理记录")
+          : recentAgents.map((a) => {
+              const liveColor = a.live === "running" ? "#6ee7c0" : a.live === "idle" ? "#ffd28a" : "rgba(180,190,205,.65)";
+              return h("div", {
+                key: `${a.child_id || ""}-${a.attempt || ""}`,
+                style: {
+                  display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8,
+                  padding: "4px 8px", borderRadius: 6, background: "rgba(255,255,255,.03)", border: "1px solid rgba(128,128,128,.15)",
+                },
+              },
+                h("div", { style: { display: "flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" } },
+                  // i18n-keep(category-a)：执行状态标签。
+                  h("span", { style: { color: liveColor, fontWeight: 700 } }, a.live === "running" ? "● 运行中" : a.live === "idle" ? "◌ 空闲" : "○ 已结束"),
+                  h("strong", { style: { color: "var(--dsw-alias-state-business-primary, #8ab4ff)" } }, a.goal || "—"),
+                  h("span", { style: chip }, a.lane || "standalone"),
+                  h("span", { style: { opacity: 0.8 } }, a.attempt || ""),
+                  a.model ? h("span", { style: { opacity: 0.65 } }, String(a.model)) : null,
+                  typeof a.tokens === "number" ? h("span", { style: { color: "#c9a4ff" } }, `${(a.tokens / 1000).toFixed(1)}k tok`) : null,
+                ),
+                // i18n-keep(category-a)：执行子代理对话跳转入口。
+                a.child_id ? h("a", {
+                  href: "#",
+                  style: { color: "var(--dsw-alias-state-business-primary, #8ab4ff)", textDecoration: "none", flexShrink: 0, fontWeight: 600 },
+                  onClick: (e) => {
+                    e.preventDefault();
+                    try { window.dispatchEvent(new CustomEvent("dsh:open-session", { detail: { sessionId: a.child_id } })); } catch {}
+                  },
+                }, "↗ 对话") : null,
+              );
+            }),
+      ),
+      msg && h("div", { style: { color: "#e05a5a" } }, msg),
   );
 }
 // ---------------------------------------------------------------------------
@@ -798,22 +1075,81 @@ const AP_DEFAULT_GROUP_SLUGS = ["interaction", "deploy-test", "backend"];
 const AP_GROUP_NAMES = { interaction: "交互", "deploy-test": "部署测试", backend: "后端" };
 function isDefaultGroup(slug) { return AP_DEFAULT_GROUP_SLUGS.indexOf(String(slug ?? "").trim()) >= 0; }
 
+// Async replies belong to a component identity, not the last rendered workspace.
+function apUseRequestScope(workspace, role = "") {
+  const ref = React.useRef(null);
+  if (!ref.current || ref.current.workspace !== workspace || ref.current.role !== role) {
+    const owner = { workspace, role, active: true, sequence: 0 };
+    owner.isCurrent = () => ref.current === owner && owner.active;
+    owner.invalidate = () => { owner.sequence++; };
+    owner.beginRead = () => {
+      const sequence = ++owner.sequence;
+      return () => owner.isCurrent() && sequence === owner.sequence;
+    };
+    ref.current = owner;
+  }
+  const scope = ref.current;
+  React.useEffect(() => { scope.active = true; return () => { scope.active = false; }; }, [scope]);
+  return scope;
+}
+
+function apUseWorkspaceState(scope, initial) {
+  const initialValue = () => typeof initial === "function" ? initial() : initial;
+  const [record, setRecord] = React.useState(() => ({ owner: scope, value: initialValue() }));
+  const value = record.owner === scope ? record.value : initialValue();
+  const setValue = React.useCallback((next) => {
+    if (!scope.isCurrent()) return;
+    setRecord((previous) => ({ owner: scope, value: typeof next === "function"
+      ? next(previous.owner === scope ? previous.value : initialValue()) : next }));
+  }, [scope]);
+  return [value, setValue];
+}
+
+function apLoadLaneData(workspace, endpoint, scope, project, setData, setRefreshing, setError, silent) {
+  if (!workspace) return;
+  const isLatest = scope.beginRead();
+  if (!silent) setRefreshing(true);
+  return fetch(endpoint, { method: "POST", credentials: "same-origin",
+    headers: { "content-type": "application/json" }, body: JSON.stringify({ workspace, action: "list" }),
+  })
+    .then((response) => response.json().then((data) => {
+      if (!response.ok || !data?.ok) throw new Error(data?.error ?? "HTTP " + response.status);
+      return data;
+    }))
+    .then((data) => { if (isLatest()) { setData(project(data)); setError(""); } })
+    // i18n-keep(category-a)：读取失败明确回显，避免误显示空集合。
+    .catch((error) => { if (isLatest()) setError("❌ 读取失败：" + (error?.message ?? error)); })
+    .finally(() => { if (isLatest()) setRefreshing(false); });
+}
+
 function apLaneShell(opts) {
-  const { key, title, count, collapsed, onToggle, onRefresh, refreshing, fullWidth, actions, hint, children, dropProps } = opts;
+  const { key, title, count, countUnit, collapsed, onToggle, onRefresh, refreshing, fullWidth, actions, hint, children, dropProps } = opts;
+  // [v0.56] countUnit：计数的**单位**（如「个版本」「个目标」）。两行装的对象种类不同，
+  // 只写「· 4」会让人以为都是同一类收纳区（Codex 复核建议）。省略时退回纯数字。
+  const countText = countUnit ? (count + " " + countUnit) : String(count);
   const labelEl = h("div", {
     key: key + "-label",
     onClick: onToggle,
     title: hint,
-    ...(dropProps ?? {}),
+    ...(dropProps ? { onDragOver: dropProps.onDragOver, onDrop: dropProps.onDrop } : {}),
     style: {
       padding: "5px 10px", borderRadius: 8, background: "rgba(128,128,128,.10)",
       display: "flex", flexDirection: "row", gap: 6, alignItems: "center", flexWrap: "wrap",
       minWidth: 0, cursor: "pointer", userSelect: "none",
+      // [v0.58] **行名必须钉在行顶**——这是「归档和回收站弄反」的真正根因（用真实 DOM 几何量出来的）：
+      // 看板根容器是 CSS Grid，行名与 body 是同一行的两个格。行名格默认 align-self=auto（=stretch），
+      // 于是它被拉高到与 body 同高；而它自己是 flex-wrap 容器、align-content 默认 stretch，
+      // 于是行名那行内容被**垂直居中**到格中间，落在自己正文标题的下方。
+      // 后果：展开「📥 归档」时，视觉上「已归档的目标」小节标题挂去了上一行（回收站），
+      // 而「▾ 📥 归档」标签漂进了卡片堆里 —— 用户读到的就是「两行内容反了」。
+      // 归档行格子越高越明显（回收站那行空、只有 70px 高，所以偏移只有 5px，看不出问题）。
+      // 修法：alignSelf + alignContent 都钉到 flex-start，行名恒在行顶。
+      alignSelf: "flex-start", alignContent: "flex-start",
       ...(dropProps && dropProps._active ? { background: "rgba(76,141,255,.18)", outline: "1px dashed rgba(76,141,255,.6)" } : {}),
       ...(fullWidth || collapsed ? { gridColumn: "1 / -1" } : {}),
     },
   },
-    h("span", { style: { fontWeight: 700, fontSize: 12 } }, (collapsed ? "▸ " : "▾ ") + title + " · " + count),
+    h("span", { style: { fontWeight: 700, fontSize: 12 } }, (collapsed ? "▸ " : "▾ ") + title + " · " + countText),
     // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
     collapsed ? h("span", { style: { opacity: 0.55, fontSize: 11 } }, "点击展开") : null,
     h("span", { style: { flex: 1 } }),
@@ -842,30 +1178,38 @@ const AP_TEMPLATE_TYPES = ["feature", "bug", "task", "improvement", "patch", "ch
 
 function TemplateLane(props) {
   const workspace = props?.workspace ?? null;
+  const requestScope = apUseRequestScope(workspace);
   if (workspace) apPanelWorkspace = workspace; // 保底：面板未挂载时模板拖拽也有 workspace
-  const [items, setItems] = React.useState([]);
-  const [form, setForm] = React.useState(null); // {id?, title, type, description, criteriaText}
-  const [busy, setBusy] = React.useState(false);
-  const [msg, setMsg] = React.useState("");
+  const [items, setItems] = apUseWorkspaceState(requestScope, []);
+  const [form, setForm] = apUseWorkspaceState(requestScope, null); // {id?, title, type, description, criteriaText}
+  const [busy, setBusyValue] = apUseWorkspaceState(requestScope, false);
+  const busyRef = React.useRef(false);
+  busyRef.current = !!busy;
+  const setBusy = (value) => {
+    if (!requestScope.isCurrent()) return;
+    busyRef.current = !!value;
+    if (value) requestScope.invalidate();
+    setBusyValue(value);
+  };
+  const [msg, setMsg] = apUseWorkspaceState(requestScope, "");
   const [collapsed, setCollapsed] = apUsePersistedState("tpl-collapsed", true); // [v0.30] 持久化（默认 true=折叠：不占位置）
-  const [refreshing, setRefreshing] = React.useState(false);
+  const [refreshing, setRefreshing] = apUseWorkspaceState(requestScope, false);
   // [v0.29] 问题 9：本行现在也承接**看板卡片**拖入（卡片拖拽由看板 React 状态驱动，不是 apDragPick）
-  const [goalHover, setGoalHover] = React.useState(false);
+  const [goalHover, setGoalHover] = apUseWorkspaceState(requestScope, false);
 
+  const [loadError, setLoadError] = apUseWorkspaceState(requestScope, "");
   const load = React.useCallback((silent) => {
-    if (!workspace) return;
-    if (!silent) setRefreshing(true);
-    fetch("/api/dsh-graph-autopilot/templates", {
-      method: "POST", credentials: "same-origin",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ workspace, action: "list" }),
-    })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => { if (d?.ok) setItems(Array.isArray(d.templates) ? d.templates : []); })
-      .catch(() => {})
-      .finally(() => setRefreshing(false));
+    if (busyRef.current) return;
+    return apLoadLaneData(workspace, "/api/dsh-graph-autopilot/templates", requestScope,
+      (data) => Array.isArray(data.templates) ? data.templates : [], setItems, setRefreshing, setLoadError, silent);
   }, [workspace]);
 
+  React.useEffect(() => {
+    const clearHover = () => setGoalHover(false);
+    window.addEventListener("dragend", clearHover, true);
+    window.addEventListener("drop", clearHover, true);
+    return () => { window.removeEventListener("dragend", clearHover, true); window.removeEventListener("drop", clearHover, true); };
+  }, [requestScope]);
   React.useEffect(() => { load(true); }, [load]);
   React.useEffect(() => {
     const h = () => load(true);
@@ -901,12 +1245,14 @@ function TemplateLane(props) {
     send({
       action: form.id ? "update" : "create",
       id: form.id ?? null,
+      scope: form.scope ?? "global",
       title,
       type: form.type,
       description: form.description,
       criteria: String(form.criteriaText ?? "").split("\n").map((s) => s.trim()).filter(Boolean),
     })
       .then(({ ok, d }) => {
+        // i18n-keep(category-a)：模板保存失败提示。
         if (!ok) setMsg("❌ " + (d?.error ?? "保存失败"));
         else { setItems(Array.isArray(d.templates) ? d.templates : []); setForm(null); setMsg(""); }
       })
@@ -915,9 +1261,9 @@ function TemplateLane(props) {
       .finally(() => setBusy(false));
   };
 
-  const del = (id) => {
+  const del = (id, scope) => {
     setBusy(true);
-    send({ action: "delete", id })
+    send({ action: "delete", id, scope })
       .then(({ ok, d }) => {
         if (!ok) setMsg("❌ " + (d?.error ?? "删除失败"));
         else { setItems(Array.isArray(d.templates) ? d.templates : []); setMsg(""); }
@@ -960,7 +1306,7 @@ function TemplateLane(props) {
   const input = { borderRadius: 6, border: "1px solid var(--dsw-alias-border-secondary, rgba(128,128,128,.35))", background: "transparent", color: "inherit", padding: "3px 8px", fontSize: 12, fontFamily: "inherit" };
 
   const cards = items.length > 0
-    ? h("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))", gap: 8 } },
+    ? h("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(240px, 100%), 1fr))", gap: 8 } },
       items.map((t) => h("div", {
         key: t.id,
         draggable: true,
@@ -968,29 +1314,32 @@ function TemplateLane(props) {
         title: "拖到任意泳道/列即按模板建目标；模板保留可重复使用",
         onDragStart: (e) => {
           try { e.dataTransfer.setData("text/plain", "autopilot-tpl:" + t.id); e.dataTransfer.effectAllowed = "copy"; } catch { /* 旧引擎 */ }
-          apDragStart("tpl", t.id);
+          apDragStart("tpl", t.id, workspace, t.scope ?? "workspace");
         },
         onDragEnd: () => apDragEnd(),
         style: {
           background: "var(--dsw-alias-bg-card, rgba(24,26,32,.85))", borderRadius: 8, padding: "8px 10px",
           border: "1px solid var(--dsw-alias-border-secondary, rgba(128,128,128,.3))",
           borderLeft: "3px solid #8a8f98", cursor: "grab", display: "flex", flexDirection: "column", gap: 4, fontSize: 12,
+          minWidth: 0, maxWidth: "100%", boxSizing: "border-box", overflowWrap: "anywhere",
         },
       },
         h("div", { style: { display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" } },
           h("b", { style: { fontSize: 12 } }, t.title),
           h("span", { style: chip }, t.type),
+          // i18n-keep(category-a)：模板共享范围提示。
+          h("span", { style: { ...chip, opacity: 0.75 } }, t.scope === "global" ? "所有工作区" : "当前工作区"),
         ),
         t.description && h("div", { style: { opacity: 0.72, fontSize: 11 } }, t.description),
         // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
         Array.isArray(t.criteria) && t.criteria.length > 0 && h("div", { style: { opacity: 0.55, fontSize: 11 } }, "判据: " + t.criteria.slice(0, 2).join(" / ") + (t.criteria.length > 2 ? " …" : "")),
         h("div", { style: { display: "flex", gap: 6, alignItems: "center", marginTop: 2 } },
           h("span", { style: { flex: 1 } }),
-          h("button", { style: btn, disabled: !!busy, onClick: () => setForm({ id: t.id, title: t.title, type: t.type, description: t.description, criteriaText: (t.criteria ?? []).join("\n") }) }, "✎ 编辑"),
-          h("button", { style: btn, disabled: !!busy, onClick: () => del(t.id) }, "✕ 删除"),
+          h("button", { style: btn, disabled: !!busy, onClick: () => setForm({ id: t.id, scope: t.scope ?? "workspace", title: t.title, type: t.type, description: t.description, criteriaText: (t.criteria ?? []).join("\n") }) }, "✎ 编辑"),
+          h("button", { style: btn, disabled: !!busy, onClick: () => del(t.id, t.scope ?? "workspace") }, "✕ 删除"),
         ),
       )))
-    : h("div", { style: { opacity: 0.6, fontSize: 12, padding: "6px 0" } }, "暂无模板。点「＋ 新建」建一个可复用任务蓝图；建好后把卡片拖到上方任意泳道即可建目标执行。");
+    : loadError ? null : h("div", { style: { opacity: 0.6, fontSize: 12, padding: "6px 0" } }, "暂无模板。点「＋ 新建」创建所有工作区共享的任务模板；建好后拖到任意泳道即可创建任务。");
 
   return apLaneShell({
     key: "tpl-lane",
@@ -1002,17 +1351,18 @@ function TemplateLane(props) {
     refreshing,
     fullWidth: !!props?.fullWidth,
     // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-    hint: "可折叠（默认折叠，省位置）；展开后每 10 秒自动刷新；模板卡可拖到任意泳道建目标，看板任务卡拖到本行可生成模板",
+    hint: "新建模板在所有工作区共享；模板卡可拖到任意泳道创建任务，看板任务卡拖到本行可生成全局模板",
     // [v0.29] 问题 9：承接看板卡片拖入 → 生成模板（无 props 时 undefined，行为不变）
     dropProps: goalDropProps,
     actions: [
       h("button", {
         key: "new", style: btn, disabled: !!busy,
-        title: "新建模板：填写标题/类型/描述/判据，之后拖到泳道即可复用",
-        onClick: (e) => { e.stopPropagation(); setCollapsed(false); setForm((f) => f ?? { id: null, title: "", type: "task", description: "", criteriaText: "" }); },
+        title: "新建模板：填写标题、类型、描述和验收条件，之后拖到泳道即可复用",
+        onClick: (e) => { e.stopPropagation(); setCollapsed(false); setForm((f) => f ?? { id: null, scope: "global", title: "", type: "task", description: "", criteriaText: "" }); },
       }, "＋ 新建"),
     ],
     children: [
+      loadError && h("div", { key: "load-error", role: "alert", style: { fontSize: 12, color: "#e05a5a" } }, loadError),
       form && h("div", { key: "form", style: { display: "flex", flexDirection: "column", gap: 6, padding: 8, borderRadius: 8, border: "1px dashed var(--dsw-alias-border-secondary, rgba(128,128,128,.4))" } },
         h("div", { style: { display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" } },
           // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
@@ -1037,7 +1387,8 @@ function TemplateLane(props) {
 }
 
 // ---------------------------------------------------------------------------
-// 回收站行（看板最底部）：已归档目标 + 已移除版本，均可一键恢复；可折叠 + 实时刷新
+// Recycle bin: removed goals and versions share one API and one row.
+// Storage directory names do not determine a second UI collection.
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 // [v0.30] 界面开关持久化：用户**显式选择**的状态（折叠/展开、开关、下拉选择）跨刷新/重启保留。
@@ -1048,7 +1399,7 @@ function TemplateLane(props) {
 //   只有「用户显式选择的界面状态」才用 apUsePersistedState。
 //   以下三类**一律不要持久化**（否则会出现「重启后显示过期/错误内容」）：
 //     ① 服务端数据（真源在服务端）：st / versions / mgr / lanePrompts / collab / items / data；
-//     ② 瞬时运行时状态：busy / msg / refreshing / purgePending / hover / goalHover /
+//     ② 瞬时运行时状态：busy / msg / refreshing / purgePending / hoverArch / goalHover /
 //        form / pointer / hoverCard / hoverLink / tick，以及 LinksLayer 的
 //        mode / pending（连线是一次性交互：重启后停在线连模式会拦住卡片点击）；
 //     ③ 正在编辑的输入草稿：goalText / promptText / laneText / collabText / recHint /
@@ -1144,19 +1495,33 @@ function apHint(children, style) {
 // [v0.25] 回收站堆叠：把多条回收站条目手动堆成一格（省地方、便于管理），可散开
 // ---------------------------------------------------------------------------
 let apTrashDragKey = null;
-function apTrashDragStart(kind, key) { apTrashDragKey = { kind, key }; }
+function apTrashDragStart(kind, key, collection = "trash", workspace = null, items = null) { apTrashDragKey = { kind, key, collection, workspace, items: Array.isArray(items) ? items.map((it) => ({ kind: it.kind, key: String(it.key) })) : null }; }
 function apTrashDragEnd() { apTrashDragKey = null; }
+// [v0.51] 泳道落点的恢复统一走 apAdoptIntoLane 的 trash 分支（回收站卡片 onDragStart 时
+// 同时设置 apDragPick("trash", key) 与 apTrashDragKey：前者供泳道落点还原、后者供堆叠判定）。
 
 function TrashLane(props) {
   const workspace = props?.workspace ?? null;
-  const [data, setData] = React.useState({ goals: [], versions: [] });
-  const [collapsed, setCollapsed] = apUsePersistedState("trash-collapsed", true); // [v0.30] 持久化（默认 true=折叠）
-  const [refreshing, setRefreshing] = React.useState(false);
-  const [busy, setBusy] = React.useState("");
-  const [msg, setMsg] = React.useState("");
-  const [purgePending, setPurgePending] = React.useState(null); // 二次确认键
+  const archiveView = props?.collection === "archive";
+  const requestScope = apUseRequestScope(workspace, archiveView);
+  const collectionData = (d) => ({ goals: archiveView ? (d.archiveGoals ?? []) : (d.goals ?? []), versions: archiveView ? [] : (d.versions ?? []), stacks: d.stacks ?? [] });
+  const [data, setData] = apUseWorkspaceState(requestScope, { goals: [], versions: [] });
+  // The endpoint returns independent recycle-bin and archive collections.
+  const [collapsed, setCollapsed] = apUsePersistedState(archiveView ? "archive-collapsed" : "trash-collapsed-v2", false);
+  const [refreshing, setRefreshing] = apUseWorkspaceState(requestScope, false);
+  const [busy, setBusyValue] = apUseWorkspaceState(requestScope, "");
+  const busyRef = React.useRef(false);
+  busyRef.current = !!busy;
+  const setBusy = (value) => {
+    if (!requestScope.isCurrent()) return;
+    busyRef.current = !!value;
+    if (value) requestScope.invalidate();
+    setBusyValue(value);
+  };
+  const [msg, setMsg] = apUseWorkspaceState(requestScope, "");
+  const [purgePending, setPurgePending] = apUseWorkspaceState(requestScope, null); // 二次确认键
   const purgeTimer = React.useRef(null);
-  const [hover, setHover] = React.useState(false);
+  const [hoverTrash, setHoverTrash] = apUseWorkspaceState(requestScope, false);
 
   /** 两步确认：第一次点变成「确认彻底删除？」，3 秒内再点才真删 */
   const purgeConfirm = (keyName, run) => {
@@ -1171,6 +1536,27 @@ function TrashLane(props) {
     run();
   };
 
+  const moveToTrash = (goal) => {
+    setBusy("move-to-trash:" + goal); setMsg("");
+    fetch("/api/dsh-graph-autopilot/trash", {
+      method: "POST", credentials: "same-origin",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ workspace, action: "move-goal-to-trash", goal }),
+    })
+      .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
+      .then(({ ok, d }) => {
+        // i18n-keep(category-a)：归档删除是可恢复的回收站转移。
+        if (!ok) { setMsg("❌ " + (d?.error ?? "移入回收站失败")); return; }
+        setData(collectionData(d));
+        setMsg("已移入回收站，可恢复");
+        window.dispatchEvent(new CustomEvent("autopilot:trash-changed"));
+      })
+      // i18n-keep(category-a)：沿用网络错误提示。
+      .catch((e) => setMsg("❌ 网络错误：" + (e?.message ?? e)))
+      .finally(() => setBusy(""));
+  };
+  const archiveDragToTrash = () => !archiveView && apTrashDragKey?.kind === "goal" && apTrashDragKey.collection === "archive" && apTrashDragKey.workspace === workspace;
+
   const purge = (body) => {
     setBusy(JSON.stringify(body)); setMsg("");
     fetch("/api/dsh-graph-autopilot/trash", {
@@ -1182,7 +1568,7 @@ function TrashLane(props) {
       .then(({ ok, d }) => {
         // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
         if (!ok) { setMsg("❌ " + (d?.error ?? "彻底删除失败")); return; }
-        setData({ goals: d.goals ?? [], versions: d.versions ?? [], stacks: d.stacks ?? [] });
+        setData(collectionData(d));
         setMsg("🗑 已彻底删除（不可恢复）");
         // [v0.34] 问题 5：彻底删除同样改变看板可见数据（目标/版本不再出现）→ 广播让看板强制刷新。
         window.dispatchEvent(new CustomEvent("autopilot:trash-changed"));
@@ -1192,27 +1578,26 @@ function TrashLane(props) {
       .finally(() => setBusy(""));
   };
 
+  const [loadError, setLoadError] = apUseWorkspaceState(requestScope, "");
   const load = React.useCallback((silent) => {
-    if (!workspace) return;
-    if (!silent) setRefreshing(true);
-    fetch("/api/dsh-graph-autopilot/trash", {
-      method: "POST", credentials: "same-origin",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ workspace, action: "list" }),
-    })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => { if (d?.ok) setData({ goals: d.goals ?? [], versions: d.versions ?? [], stacks: d.stacks ?? [] }); })
-      .catch(() => {})
-      .finally(() => setRefreshing(false));
-  }, [workspace]);
+    if (busyRef.current) return;
+    return apLoadLaneData(workspace, "/api/dsh-graph-autopilot/trash", requestScope,
+      collectionData, setData, setRefreshing, setLoadError, silent);
+  }, [workspace, archiveView]);
 
+  React.useEffect(() => {
+    const clearHover = () => setHoverTrash(false);
+    window.addEventListener("dragend", clearHover, true);
+    window.addEventListener("drop", clearHover, true);
+    return () => { window.removeEventListener("dragend", clearHover, true); window.removeEventListener("drop", clearHover, true); };
+  }, [requestScope]);
   React.useEffect(() => { load(true); }, [load]);
   React.useEffect(() => {
     const h = () => load(true);
     window.addEventListener("autopilot:trash-changed", h);
     return () => window.removeEventListener("autopilot:trash-changed", h);
   }, [load]);
-  // 实时刷新：展开时每 10 秒自动同步（后台标签页跳过；切回前台立即补拉一次）
+  // Refresh only while the recycle bin is expanded and visible.
   React.useEffect(() => {
     if (collapsed) return undefined;
     const t = setInterval(() => {
@@ -1236,7 +1621,7 @@ function TrashLane(props) {
       .then(({ ok, d }) => {
         // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
         if (!ok) { setMsg("❌ " + (d?.error ?? "恢复失败")); return; }
-        setData({ goals: d.goals ?? [], versions: d.versions ?? [], stacks: d.stacks ?? [] });
+        setData(collectionData(d));
         setMsg("✅ 已恢复：" + (d.restored ?? ""));
         // 让看板立即重绘（恢复的目标/版本要马上出现）
         window.dispatchEvent(new CustomEvent("autopilot:adopted", { detail: { restored: d.restored } }));
@@ -1252,13 +1637,13 @@ function TrashLane(props) {
     fetch("/api/dsh-graph-autopilot/trash", {
       method: "POST", credentials: "same-origin",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ workspace, action: "restore-all-draft" }),
+      body: JSON.stringify({ workspace, action: "restore-all-draft", goals: data.goals.map((g) => g.id) }),
     })
       .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
       .then(({ ok, d }) => {
         // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
         if (!ok) { setMsg("❌ " + (d?.error ?? "全部撤回失败")); return; }
-        setData({ goals: d.goals ?? [], versions: d.versions ?? [], stacks: d.stacks ?? [] });
+        setData(collectionData(d));
         // 返回条数防御式读取：可能是数字、数组或计数别名
         const countOf = (v) => (Array.isArray(v) ? v.length : typeof v === "number" ? v : v == null ? 0 : 1);
         const doneN = countOf(d?.restored ?? d?.restoredGoals ?? d?.restoredCount ?? d?.count);
@@ -1280,20 +1665,34 @@ function TrashLane(props) {
   const memberAlive = (it) => !!it && (it.kind === "version" ? versionKeys.has(String(it.key)) : goalIds.has(String(it.key)));
   const goalTitleOf = (key) => { const g = (data.goals ?? []).find((x) => String(x.id) === String(key)); return g ? g.title : null; };
   const versionNameOf = (key) => { const v = (data.versions ?? []).find((x) => [x.dir, x.slug, x.name].some((k) => k != null && String(k) === String(key))); return v ? v.name : null; };
-  // 成员显示「标题（id）」；查不到标题再退化为裸 id
-  const memberLabel = (it) => (it.kind === "version" ? (versionNameOf(it.key) ?? it.key) : (goalTitleOf(it.key) ?? it.key));
+  // 成员显示「标题（id）」；查不到标题再退化为裸 id。把 id 合入同一标签，
+  // 避免成员行右侧再渲染一枚重复的 id chip，也让无障碍名称和视觉文本一致。
+  const memberLabel = (it) => {
+    const key = String(it?.key ?? "");
+    const title = it?.kind === "version" ? versionNameOf(key) : goalTitleOf(key);
+    const label = title == null ? "" : String(title).trim();
+    return label && label !== key ? `${label}（${key}）` : label || key;
+  };
   /** 过滤掉已不在回收站的成员；不足 2 项 → null（该堆叠视作不存在） */
   const liveMembers = (s) => { const kept = (s.items ?? []).filter(memberAlive); return kept.length >= 2 ? kept : null; };
-  /** 展示名：旧数据把卡片标题当堆叠名（与成员标题重合）→ 改用描述名；用户自定义名则原样保留 */
+  /** 展示名：历史数据有三种形态——① 卡片标题（v0.29 前）② "堆叠 N 项 · label"（v0.29–0.50，与右侧
+   *  计数 chip 重复，即用户截图里的「堆叠 2 项·X 2 项」）③ "堆叠 · label"（v0.51 起）。
+   *  这里统一归一成**纯标签**：计数只由右侧 chip 展示，标题里不再出现。 */
   const stackTitle = (s, members) => {
     const stored = String(s.name ?? "").trim();
-    const looksLikeCardTitle = stored && members.some((m) => String(memberLabel(m)) === stored);
-    if (stored && !looksLikeCardTitle) return stored;
+    // i18n-keep(category-a)：前缀剥离正则针对本插件自己写入的中文堆叠名（不新增 i18n 词条）。
+    const stripped = stored.replace(/^堆叠\s*(?:\d+\s*项\s*·\s*|·\s*)/, "");
+    if (stripped) return stripped;
     const label = members.length > 0 ? String(memberLabel(members[0])) : "";
-    // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-    return "堆叠 " + members.length + " 项" + (label ? " · " + label.slice(0, 8) : "");
+    return label ? String(label).slice(0, 12) : "堆叠";
   };
-  const liveStacks = (data.stacks ?? []).map((s) => ({ s, members: liveMembers(s) })).filter((x) => x.members);
+  // Keep each row's members homogeneous, including stacks saved before the rows were split.
+  // A singleton remains an ordinary card; this projection never rewrites stored stacks.
+  const liveStacks = (data.stacks ?? []).flatMap((s) => {
+    const members = liveMembers(s) ?? [];
+    return ["version", "goal"].map((kind) => ({ s, members: members.filter((it) => it.kind === kind) }))
+      .filter((x) => x.members.length >= 2);
+  });
   // [v0.34] 问题 9：**堆叠后外部不再占位** —— 已被任何 liveStacks 覆盖的条目从普通列表里排除，
   // 否则同一目标会出现两次（堆叠格内一次 + 普通列表里各占一张卡，即用户截图里的重复卡片）。
   // 口径与上方 liveMembers 完全一致：goal 按 id、version 按 dir/slug/name 任一命中即算「已被堆叠覆盖」；
@@ -1315,8 +1714,123 @@ function TrashLane(props) {
   const looseGoals = (data.goals ?? []).filter((g) => !goalStacked(g));
   const looseVersions = (data.versions ?? []).filter((v) => !versionStacked(v));
 
-  const total = data.goals.length + data.versions.length;
-  const children = [
+  // [v0.51] 堆叠动作收敛为单一函数：目标卡与版本卡共用（此前只有目标卡能当堆叠落点）。
+  // 调用方先自行判「拖拽键与落点相同则忽略」，本函数负责合并既有堆叠交集并 POST。
+  const stackOnto = (tgt, targetItems = null) => {
+    if (!apTrashDragKey) return;
+    const src = apTrashDragKey;
+    const seed = (Array.isArray(src.items) && src.items.length ? src.items : [{ kind: src.kind, key: src.key }])
+      .filter((it) => it && (it.kind === "goal" || it.kind === "version"));
+    const target = (Array.isArray(targetItems) && targetItems.length ? targetItems : [tgt])
+      .filter((it) => it && (it.kind === "goal" || it.kind === "version"));
+    if (!seed.length || !target.length || seed.some((it) => it.kind !== target[0].kind) || target.some((it) => it.kind !== target[0].kind)) return;
+    if (seed.every((it) => target.some((x) => x.kind === it.kind && String(x.key) === String(it.key)))) return;
+    if (seed.some((it) => !memberAlive(it)) || target.some((it) => !memberAlive(it))) return;
+    apTrashDragKey = null;
+    const keyOf = (it) => it.kind + ":" + String(it.key);
+    const initial = [...seed, ...target];
+    const merged = [];
+    for (const s of (data.stacks ?? [])) {
+      const its = (Array.isArray(s.items) ? s.items : []).filter((it) => it.kind === target[0].kind && memberAlive(it));
+      if (its.some((it) => initial.some((x) => keyOf(x) === keyOf(it)))) merged.push(...its);
+    }
+    merged.push(...initial);
+    const seen = new Set();
+    const items = merged.filter((it) => { const k = keyOf(it); if (seen.has(k)) return false; seen.add(k); return true; });
+    const first = items.find((it) => it.kind === "goal") ?? items[0];
+    const firstTitle = first ? String(memberLabel(first)) : "";
+    // i18n-keep(category-a)：本处新增的用户可见堆叠名按要求直接使用中文（不新增 i18n 词条）。
+    const name = "堆叠 · " + (firstTitle ? firstTitle.slice(0, 8) : "未命名");
+    setBusy("stack"); setMsg("");
+    fetch("/api/dsh-graph-autopilot/trash", { method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" }, body: JSON.stringify({ workspace, action: "stack", name, items }) })
+      .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
+      .then(({ ok, d }) => { if (!ok) { setMsg("❌ " + (d?.error ?? "堆叠失败")); return; } setData(collectionData(d)); setMsg("🧱 已堆成一格（可继续拖入更多任务）"); })
+      .catch((e2) => setMsg("❌ " + (e2?.message ?? "网络错误")))
+      .finally(() => setBusy(""));
+  };
+  const trashDragItems = () => {
+    const src = apTrashDragKey;
+    const expectedCollection = archiveView ? "archive" : "trash";
+    if (!src || (src.collection && src.collection !== expectedCollection) || (src.workspace && src.workspace !== workspace)) return [];
+    return src.items?.length ? src.items : (src.kind === "goal" || src.kind === "version" ? [src] : []);
+  };
+  const trashDragOverFor = (kind, key) => (e) => {
+    const items = trashDragItems();
+    if (items.length && items.every((it) => it.kind === kind) && !items.some((it) => String(it.key) === String(key))) { e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = "copy"; }
+  };
+  const trashDropFor = (kind, key) => (e) => {
+    const items = trashDragItems();
+    if (!items.length || items.some((it) => it.kind !== kind) || items.some((it) => String(it.key) === String(key))) return;
+    e.preventDefault(); e.stopPropagation(); stackOnto({ kind, key });
+  };
+  const trashStackDropFor = (stack) => (e) => {
+    const targetItems = (stack?.items ?? []).filter(memberAlive);
+    const items = trashDragItems();
+    if (!targetItems.length || !items.length || items.some((it) => it.kind !== targetItems[0].kind) || targetItems.some((it) => it.kind !== items[0].kind)) return;
+    e.preventDefault(); e.stopPropagation(); stackOnto(targetItems[0], targetItems);
+  };
+  const versionStacks = liveStacks.filter(({ members }) => members.some((it) => it.kind === "version"));
+  const goalStacks = liveStacks.filter(({ members }) => members.some((it) => it.kind === "goal"));
+  const uncategorizedStacks = liveStacks.filter(({ members }) => !members.some((it) => it.kind === "version" || it.kind === "goal"));
+  const trashStacks = [...versionStacks, ...uncategorizedStacks];
+
+  const renderStack = ({ s, members }) => h("details", {
+    key: s.id,
+    draggable: true,
+    onDragStart: (e) => {
+      try { e.dataTransfer.setData("text/plain", "autopilot-trash:stack:" + s.id); e.dataTransfer.effectAllowed = "copy"; } catch { /* 旧引擎 */ }
+      apTrashDragStart("stack", s.id, archiveView ? "archive" : "trash", workspace, members);
+    },
+    onDragEnd: () => apTrashDragEnd(),
+    onDragOver: trashStackDropFor(s),
+    onDrop: trashStackDropFor(s),
+    // i18n-keep(category-a)：堆叠无障碍名称是本插件中文界面文案。
+    ariaLabel: `堆叠 ${stackTitle(s, members)}，共 ${members.length} 项，可继续拖入同类任务`,
+    "aria-label": `堆叠 ${stackTitle(s, members)}，共 ${members.length} 项，可继续拖入同类任务`,
+    style: { background: "linear-gradient(135deg, rgba(42,48,62,.92), rgba(24,26,32,.86))", borderRadius: 10, padding: "12px", border: "1px solid rgba(140,160,190,.42)", borderLeft: "4px solid #7aa2d8", fontSize: 12, minWidth: 0, maxWidth: "100%", boxSizing: "border-box", overflowWrap: "anywhere", cursor: "grab", boxShadow: "0 5px 18px rgba(0,0,0,.16)" },
+  },
+    h("summary", { style: { cursor: "pointer", display: "list-item", lineHeight: 1.5 } },
+      h("span", { style: { display: "inline-flex", flexDirection: "column", gap: 7, verticalAlign: "top", width: "calc(100% - 20px)", minWidth: 0 } },
+        h("span", { style: { display: "flex", gap: 8, alignItems: "flex-start", minWidth: 0 } },
+      // i18n-keep(category-a)：堆叠标题与成员数提示为本插件既有中文 UI（不新增 i18n 词条）。
+      // [v0.29] 问题 1：不再用卡片标题当堆叠名；成员数按过滤后的真实条目计
+      h("b", { title: stackTitle(s, members), style: { flex: 1, minWidth: 0, fontSize: 13, display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" } }, stackTitle(s, members)),
+          h("span", { style: { ...AP_ROW_CHIP, flexShrink: 0, background: "rgba(122,162,216,.22)", borderColor: "rgba(122,162,216,.45)" } }, members.length + " 层堆叠"),
+          h("span", { title: "继续拖入同类任务或其他堆叠", style: { fontSize: 10, opacity: 0.68, flexShrink: 0 } }, "可继续合并"),
+        ),
+        h("span", { title: members.map(memberLabel).join(" · "), style: { fontSize: 11, opacity: 0.65, minHeight: 33, display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden", lineHeight: 1.5 } }, members.map(memberLabel).join(" · ")),
+      ),
+    ),
+    h("div", { style: { display: "flex", flexDirection: "column", gap: 8, margin: "12px 0", paddingTop: 10, borderTop: "1px solid var(--dsw-alias-border-secondary, rgba(128,128,128,.3))", maxHeight: 260, overflowY: "auto", paddingRight: 3 } },
+      // [v0.29] 问题 1：成员行显示「标题（id）」，查不到标题再退化为 id
+       members.map((it) => h("div", { key: it.kind + ":" + it.key, style: { display: "flex", gap: 8, alignItems: "flex-start", fontSize: 12 } },
+         h("span", { style: { flex: 1, minWidth: 0 } }, memberLabel(it)))),
+    ),
+    h("div", { style: { display: "flex", gap: 6, justifyContent: "flex-end" } },
+      h("button", {
+        style: AP_ROW_BTN, disabled: !!busy,
+        onClick: () => {
+          setBusy("unstack"); setMsg("");
+          fetch("/api/dsh-graph-autopilot/trash", {
+            method: "POST", credentials: "same-origin",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ workspace, action: "unstack", id: s.id }),
+          })
+            .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
+            .then(({ ok, d }) => {
+              // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
+              if (!ok) { setMsg("❌ " + (d?.error ?? "取消堆叠失败")); return; }
+              setData(collectionData(d));
+              setMsg("已取消该堆叠");
+            })
+            .catch((e2) => setMsg("❌ " + (e2?.message ?? "网络错误")))
+            .finally(() => setBusy(""));
+        },
+      }, "取消堆叠"),
+    ),
+  );
+
+  const versionChildren = [
     // [v0.34] 问题 9：整节以 **loose** 条目为准——全被堆叠覆盖时小节不渲染（不留空标题）。
     // i18n-keep(category-a)：本处小节标题沿用既有中文（未新增 i18n 词条）。
     looseVersions.length > 0 && h("div", { key: "v", style: { display: "flex", flexDirection: "column", gap: 4 } },
@@ -1324,7 +1838,20 @@ function TrashLane(props) {
       h("div", { style: { display: "flex", flexWrap: "wrap", overflowX: "auto", gap: 8, paddingBottom: 4 } },
         looseVersions.map((v) => h("div", {
           key: v.dir,
-          style: { background: "var(--dsw-alias-bg-card, rgba(24,26,32,.85))", borderRadius: 8, padding: "8px 10px", border: "1px solid var(--dsw-alias-border-secondary, rgba(128,128,128,.3))", borderLeft: "3px solid #8a8f98", display: "flex", flexDirection: "column", gap: 4, fontSize: 12 },
+          // [v0.51] 版本卡此前**完全没有拖拽处理器**（只有目标卡能拖/能当堆叠落点）——补齐同一套：
+          // 拖到泳道 = 整体还原该版本泳道；拖到另一条回收站条目上 = 堆成一格。
+          draggable: true,
+          // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
+          title: "拖到泳道 = 整体还原该版本泳道；拖到另一条回收站条目上 = 堆成一格",
+          onDragStart: (e) => {
+            try { e.dataTransfer.setData("text/plain", "autopilot-trash:v:" + v.dir); e.dataTransfer.effectAllowed = "copy"; } catch { /* 旧引擎 */ }
+            apDragStart("trash", "v:" + v.dir, workspace); // 泳道落点经 apAdoptIntoLane 的 trash 分支还原（v0.51 起支持版本）
+            apTrashDragStart("version", v.dir);
+          },
+          onDragEnd: () => { apDragEnd(); apTrashDragEnd(); },
+          onDragOver: trashDragOverFor("version", v.dir),
+          onDrop: trashDropFor("version", v.dir),
+          style: { background: "var(--dsw-alias-bg-card, rgba(24,26,32,.85))", borderRadius: 8, padding: "8px 10px", border: "1px solid var(--dsw-alias-border-secondary, rgba(128,128,128,.3))", borderLeft: "3px solid #8a8f98", display: "flex", flexDirection: "column", gap: 4, fontSize: 12, cursor: "grab", minWidth: 0, maxWidth: "100%", boxSizing: "border-box", overflowWrap: "anywhere" },
         },
           h("div", { style: { display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" } },
             h("b", null, "🏷️ " + v.name),
@@ -1332,181 +1859,140 @@ function TrashLane(props) {
           ),
           // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
           h("div", { style: { opacity: 0.6, fontSize: 11 } }, "移入时间：" + (v.moved_at || "—")),
-          h("div", { style: { display: "flex", gap: 6, justifyContent: "flex-end" } },
-            h("button", { style: AP_ROW_BTN, disabled: !!busy, onClick: () => restore({ action: "restore-version", dir: v.dir }) }, busy.indexOf(v.dir) >= 0 ? "…" : "↩ 恢复版本"),
+          h("div", { style: { display: "flex", flexWrap: "wrap", gap: 6, justifyContent: "flex-end" } },
+            h("button", { style: AP_ROW_BTN, disabled: !!busy, onClick: () => restore({ action: "restore-version", dir: v.dir }) }, busy.indexOf(v.dir) >= 0 ? "…" : "↩ 恢复版本泳道"),
             h("button", {
               style: { ...AP_ROW_BTN, color: "#e05a5a" }, disabled: !!busy,
-              title: "彻底删除（不可恢复，需点两次确认）",
+              title: "彻底删除该版本（不可恢复，需点两次确认）",
               onClick: () => purgeConfirm(`version:${v.dir}`, () => purge({ action: "purge-version", dir: v.dir, confirm: true })),
-            }, purgePending === `version:${v.dir}` ? "确认彻底删除？" : "🗑 彻底删除"),
+            }, purgePending === `version:${v.dir}` ? "确认彻底删除？" : "🗑 彻底删除版本"),
           ),
         )))),
-    // [v0.34] 问题 9：**「已归档的目标」小节以 looseGoals 为准**（原条件 data.goals.length > 0）——
-    // 目标全部被堆叠覆盖时该小节整体不渲染，不留空标题 + 孤立的「↩ 全部撤回草稿」按钮。
+    // [v0.25] 堆叠：拖条目到另一条上即成一堆；用原生 details 展开（无需额外状态），可「散开」
+    // 多成员堆叠可继续拖拽合并，成员数量不限；少于两项的历史残留不渲染。
+    trashStacks.length > 0 && h("div", { key: "version-stacks", style: { display: "flex", flexDirection: "column", gap: 4 } },
+      // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
+      h("div", { className: "dg-hint", style: { fontSize: 11, opacity: 0.7 } }, "版本堆叠（点标题展开，点「取消堆叠」拆开）"),
+      h("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(240px, 100%), 1fr))", alignItems: "start", gap: 8 } },
+        trashStacks.map(renderStack)
+      )),
+  ];
+
+  const goalChildren = [
     looseGoals.length > 0 && h("div", { key: "g", style: { display: "flex", flexDirection: "column", gap: 4 } },
-      h("div", { style: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" } },
-        // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-        h("div", { style: { fontSize: 11, opacity: 0.7 } }, "已归档的目标（恢复后回到原泳道）"),
-        // [v0.29] 问题 5：一次性把全部已归档目标撤回「草稿」泳道
-        h("button", {
-          style: AP_ROW_BTN, disabled: !!busy,
-          title: "把回收站里所有已归档目标一次性撤回「草稿」泳道",
-          onClick: () => restoreAllDraft(),
-        }, busy === "restore-all-draft" ? "…" : "↩ 全部撤回草稿"),
-      ),
-      h("div", { style: { display: "flex", flexWrap: "wrap", overflowX: "auto", gap: 8, paddingBottom: 4 } },
+      // [v0.55] 这里不再放第二枚「↩ 全部撤回草稿」——同一动作在行头 actions 里已有一枚，
+      // 同屏两枚完全相同的按钮属于重复显示（用户：「重复的归档就不要显示了」）。
+      // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
+      h("div", { style: { fontSize: 11, opacity: 0.7 } }, archiveView ? "已归档的任务（恢复后回到原泳道）" : "已移入回收站的任务（恢复后回到原泳道）"),
+      h("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(240px, 100%), 1fr))", gap: 8 } },
         looseGoals.map((g) => h("div", {
           key: g.id,
           draggable: true,
           // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-          title: "拖到泳道 = 恢复并落到该泳道；拖到另一条回收站条目上 = 堆成一格",
+          title: archiveView ? "拖到回收站 = 删除并保留恢复；拖到泳道 = 恢复；拖到另一条归档任务上 = 堆成一格" : "拖到泳道 = 恢复并落到该泳道；拖到另一条回收站任务上 = 堆成一格",
           onDragStart: (e) => {
-            try { e.dataTransfer.setData("text/plain", "autopilot-trash:" + g.id); e.dataTransfer.effectAllowed = "copy"; } catch { /* 旧引擎 */ }
-            apDragStart("trash", g.id);
-            apTrashDragStart("goal", g.id);
+            try { e.dataTransfer.setData("text/plain", "autopilot-trash:" + g.id); e.dataTransfer.effectAllowed = archiveView ? "move" : "copy"; } catch { /* 旧引擎 */ }
+            apDragStart("trash", g.id, workspace);
+            apTrashDragStart("goal", g.id, archiveView ? "archive" : "trash", workspace);
           },
           onDragEnd: () => { apDragEnd(); apTrashDragEnd(); },
-          // [v0.25] 拖到另一条上 = 堆成一格（自动堆叠，省地方便于管理）
-          onDragOver: (e) => { if (apTrashDragKey && apTrashDragKey.key !== g.id) { e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = "copy"; } },
-          onDrop: (e) => {
-            if (!apTrashDragKey || apTrashDragKey.key === g.id) return;
-            e.preventDefault(); e.stopPropagation();
-            const src = apTrashDragKey;
-            apTrashDragKey = null;
-            const keyOf = (it) => it.kind + ":" + String(it.key);
-            const tgt = { kind: "goal", key: g.id };
-            const seed = [src, tgt]; // 被拖的条目在前（堆叠名取首个成员标题）
-            // [v0.29] 问题 1：若目标条目已属于某个堆叠（或新成员与已有堆叠有交集）→ 把两者并集交给后端去重，
-            // 避免出现两个成员高度重叠 / 同名的堆叠。
-            const merged = [];
-            for (const s of (data.stacks ?? [])) {
-              // 只并入「仍在回收站里」的成员，别把幽灵成员带进新堆叠
-              const its = (Array.isArray(s.items) ? s.items : []).filter(memberAlive);
-              if (its.some((it) => seed.some((x) => keyOf(x) === keyOf(it)))) merged.push(...its);
-            }
-            merged.push(...seed);
-            const seen = new Set();
-            const items = merged.filter((it) => { const k = keyOf(it); if (seen.has(k)) return false; seen.add(k); return true; });
-            // [v0.29] 名字不再用卡片标题（原来两个堆叠都叫被拖到的卡片标题如「迭代优化」）
-            const first = items.find((it) => it.kind === "goal") ?? items[0];
-            const firstTitle = first ? (goalTitleOf(first.key) ?? first.key) : "";
-            // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-            const name = "堆叠 " + items.length + " 项" + (firstTitle ? " · " + String(firstTitle).slice(0, 8) : "");
-            setBusy("stack"); setMsg("");
-            fetch("/api/dsh-graph-autopilot/trash", {
-              method: "POST", credentials: "same-origin",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify({ workspace, action: "stack", name, items }),
-            })
-              .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
-              .then(({ ok, d }) => {
-                if (!ok) { setMsg("❌ " + (d?.error ?? "堆叠失败")); return; }
-                setData({ goals: d.goals ?? [], versions: d.versions ?? [], stacks: d.stacks ?? [] });
-                setMsg("🧱 已堆成一格（点「散开」可拆）");
-              })
-              // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-              .catch((e2) => setMsg("❌ " + (e2?.message ?? "网络错误")))
-              .finally(() => setBusy(""));
-          },
-          style: { background: "var(--dsw-alias-bg-card, rgba(24,26,32,.85))", borderRadius: 8, padding: "8px 10px", border: "1px solid var(--dsw-alias-border-secondary, rgba(128,128,128,.3))", borderLeft: "3px solid #6b7280", display: "flex", flexDirection: "column", gap: 4, fontSize: 12, cursor: "grab" },
+          // [v0.25] 拖到另一条上 = 堆成一格（自动堆叠，省地方便于管理）；[v0.51] 与版本卡共用同一套判定
+          onDragOver: trashDragOverFor("goal", g.id),
+          onDrop: trashDropFor("goal", g.id),
+          style: { background: "var(--dsw-alias-bg-card, rgba(24,26,32,.85))", borderRadius: 8, padding: "8px 10px", border: "1px solid var(--dsw-alias-border-secondary, rgba(128,128,128,.3))", borderLeft: "3px solid #8a8f98", cursor: "grab", display: "flex", flexDirection: "column", gap: 4, fontSize: 12, minWidth: 0, maxWidth: "100%", boxSizing: "border-box", overflowWrap: "anywhere" },
         },
           h("div", { style: { display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" } },
-            h("b", null, g.title),
+            h("b", { style: { fontSize: 12 } }, g.title),
+            g.type ? h("span", { style: AP_ROW_CHIP }, g.type) : null,
             h("span", { style: AP_ROW_CHIP }, g.id),
           ),
-          h("div", { className: "dg-hint", style: { opacity: 0.6, fontSize: 11 } }, "来源：" + g.from),
-          h("div", { style: { display: "flex", gap: 6, justifyContent: "flex-end" } },
-            h("button", { style: AP_ROW_BTN, disabled: !!busy, onClick: () => restore({ action: "restore-goal", goal: g.id }) }, busy.indexOf(g.id) >= 0 ? "…" : "↩ 恢复目标"),
+          g.desc && h("div", { style: { opacity: 0.72, fontSize: 11 } }, g.desc),
+          // i18n-keep(category-a)：卡片信息行与恢复按钮文案为本插件既有中文 UI（不新增 i18n 词条）。
+          h("div", { className: "dg-hint", style: { opacity: 0.55, fontSize: 11 } }, "来源：" + g.from),
+          h("div", { style: { display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: 6, alignItems: "center", marginTop: 2 } },
+            h("span", { style: { flex: 1 } }),
+            h("button", { style: AP_ROW_BTN, disabled: !!busy, onClick: () => restore({ action: "restore-goal", goal: g.id }) }, busy.indexOf(g.id) >= 0 ? "…" : "↩ 恢复到原泳道"),
             // [v0.19] 一键回草稿
             h("button", {
               style: AP_ROW_BTN, disabled: !!busy,
               // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
               title: "取消归档并直接回到「草稿」泳道",
               onClick: () => restore({ action: "to-draft", goal: g.id }),
-            }, "→ 草稿"),
+            }, "→ 移回草稿"),
             h("button", {
               style: { ...AP_ROW_BTN, color: "#e05a5a" }, disabled: !!busy,
-              title: "彻底删除（不可恢复，需点两次确认）",
-              onClick: () => purgeConfirm(`goal:${g.id}`, () => purge({ action: "purge-goal", goal: g.id, confirm: true })),
-            }, purgePending === `goal:${g.id}` ? "确认彻底删除？" : "🗑 彻底删除"),
+              title: archiveView ? "移入回收站，可恢复" : "彻底删除该目标（不可恢复，需点两次确认）",
+              onClick: () => archiveView ? moveToTrash(g.id) : purgeConfirm(`goal:${g.id}`, () => purge({ action: "purge-goal", goal: g.id, confirm: true })),
+            }, archiveView ? "🗑 删除" : (purgePending === `goal:${g.id}` ? "确认彻底删除？" : "🗑 彻底删除目标")),
           ),
         )))),
-    // [v0.25] 堆叠：拖条目到另一条上即成一堆；用原生 details 展开（无需额外状态），可「散开」
-    // [v0.29] 问题 1：只渲染**过滤后仍 ≥2 项**的堆叠（成员已不在回收站的堆叠直接当作不存在）
-    liveStacks.length > 0 && h("div", { key: "stacks", style: { display: "flex", flexDirection: "column", gap: 4 } },
+    goalStacks.length > 0 && h("div", { key: "goal-stacks", style: { display: "flex", flexDirection: "column", gap: 4 } },
       // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-      h("div", { className: "dg-hint", style: { fontSize: 11, opacity: 0.7 } }, "堆叠（把一条拖到另一条上即可成堆；点标题展开，点「散开」拆开）"),
-      h("div", { style: { display: "flex", flexWrap: "wrap", gap: 8 } },
-        liveStacks.map(({ s, members }) => h("details", {
-          key: s.id,
-          style: { background: "var(--dsw-alias-bg-card, rgba(24,26,32,.85))", borderRadius: 8, padding: "6px 10px", border: "1px solid var(--dsw-alias-border-secondary, rgba(128,128,128,.3))", borderLeft: "3px solid #8a8f98", fontSize: 12, minWidth: 200 },
-        },
-          h("summary", { style: { cursor: "pointer", display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" } },
-            // [v0.29] 问题 1：不再用卡片标题当堆叠名；成员数按过滤后的真实条目计
-            h("b", null, "🧱 " + stackTitle(s, members)),
-            h("span", { style: AP_ROW_CHIP }, members.length + " 项"),
-          ),
-          h("div", { style: { display: "flex", flexDirection: "column", gap: 2, margin: "6px 0 2px 4px" } },
-            // [v0.29] 问题 1：成员行显示「标题（id）」，查不到标题再退化为 id
-            members.map((it) => h("div", { key: it.kind + ":" + it.key, style: { fontSize: 11, opacity: 0.9 } },
-              `${it.kind === "version" ? "🏷️ " : ""}${memberLabel(it)}（${it.key}）`)),
-          ),
-          h("div", { style: { display: "flex", gap: 6, justifyContent: "flex-end" } },
-            h("button", {
-              style: AP_ROW_BTN, disabled: !!busy,
-              onClick: () => {
-                setBusy("unstack"); setMsg("");
-                fetch("/api/dsh-graph-autopilot/trash", {
-                  method: "POST", credentials: "same-origin",
-                  headers: { "content-type": "application/json" },
-                  body: JSON.stringify({ workspace, action: "unstack", id: s.id }),
-                })
-                  .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
-                  .then(({ ok, d }) => {
-                    // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-                    if (!ok) { setMsg("❌ " + (d?.error ?? "散开失败")); return; }
-                    setData({ goals: d.goals ?? [], versions: d.versions ?? [], stacks: d.stacks ?? [] });
-                    setMsg("已散开该堆叠");
-                  })
-                  .catch((e2) => setMsg("❌ " + (e2?.message ?? "网络错误")))
-                  .finally(() => setBusy(""));
-              },
-            }, "散开"),
-          ),
-        )))),
-    total === 0 && h("div", { key: "empty", style: { opacity: 0.6, fontSize: 12, padding: "6px 0" } }, "回收站是空的：被移除的版本泳道与已归档目标都会出现在这里，可随时恢复。"),
-    msg && h("div", { key: "msg", style: { fontSize: 11, color: msg.indexOf("❌") === 0 ? "#e05a5a" : "#3ecf8e" } }, msg),
+      h("div", { className: "dg-hint", style: { fontSize: 11, opacity: 0.7 } }, "目标堆叠（点标题展开，点「取消堆叠」拆开）"),
+      h("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(240px, 100%), 1fr))", alignItems: "start", gap: 8 } },
+        goalStacks.map(renderStack)
+      )),
   ];
 
   return apLaneShell({
-    key: "trash-lane",
-    // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-    title: "🗑 回收站",
-    count: total,
-    collapsed,
-    onToggle: () => setCollapsed((c) => !c),
-    onRefresh: () => load(false),
-    refreshing,
-    fullWidth: !!props?.fullWidth,
-    hint: "可折叠（默认折叠，省位置）；展开后每 10 秒自动刷新；把看板卡片拖进来=移入回收站，把回收站条目拖出去=恢复并落到该泳道",
-    // [v0.18] 承接看板卡片拖入（= 归档进回收站）；拖拽悬停时本行自动展开，方便落点
-    dropProps: props?.anyDrag ? {
-      _active: hover,
-      onDragOver: (e) => {
-        e.preventDefault();
-        e.dataTransfer.dropEffect = "move";
-        if (collapsed) setCollapsed(false);
-        if (!hover) setHover(true);
+      key: archiveView ? "archive-lane" : "trash-lane",
+      // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
+      title: archiveView ? "📥 归档" : "🗑 回收站",
+      count: data.goals.length,
+      countUnit: archiveView ? "个任务" : "个任务 · " + data.versions.length + " 个版本",
+      collapsed,
+      onToggle: () => setCollapsed((c) => !c),
+      onRefresh: () => load(false),
+      refreshing,
+      fullWidth: !!props?.fullWidth,
+      actions: [
+        // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
+        data.goals.length > 0 && h("button", {
+          key: "restore-all",
+          style: AP_ROW_BTN, disabled: !!busy,
+          title: archiveView ? "把归档中的所有任务一次性移回「草稿」泳道" : "把回收站中的所有任务一次性移回「草稿」泳道",
+          onClick: (e) => { e.stopPropagation(); restoreAllDraft(); },
+        }, busy === "restore-all-draft" ? "…" : "↩ 全部移回草稿"),
+      ],
+      // i18n-keep(category-a)：本处新增的用户可见提示文案按要求直接使用中文（不新增 i18n 词条）。
+      hint: archiveView ? "这里保存主动归档的任务；点击删除或拖到回收站可移入回收站，仍可恢复；将看板任务拖到本行即可归档" : "这里保存移出的任务与版本：可恢复到原泳道；任务也可移回草稿。将看板任务或归档任务拖到本行即可移入回收站，每 10 秒自动刷新",
+      dropProps: {
+        _active: hoverTrash,
+        onDragOver: (e) => {
+          if (!props?.anyDrag && !archiveDragToTrash()) return;
+          e.preventDefault();
+          e.stopPropagation();
+          e.dataTransfer.dropEffect = "move";
+          if (collapsed) setCollapsed(false);
+          if (!hoverTrash) setHoverTrash(true);
+        },
+        onDrop: (e) => {
+          if (!props?.anyDrag && !archiveDragToTrash()) return;
+          e.preventDefault();
+          e.stopPropagation();
+          setHoverTrash(false);
+          if (archiveDragToTrash()) {
+            const goal = apTrashDragKey.key;
+            apDragEnd(); apTrashDragEnd();
+            moveToTrash(goal);
+            return;
+          }
+          const gid = props?.dragGoalId;
+          if (gid && typeof props?.onDropCard === "function") props.onDropCard(gid);
+        },
       },
-      onDrop: (e) => {
-        e.preventDefault();
-        setHover(false);
-        const gid = props?.dragGoalId;
-        if (gid && typeof props?.onDropCard === "function") props.onDropCard(gid);
-      },
-    } : undefined,
-    children,
-  });
+      children: [
+      loadError && h("div", { key: "load-error", role: "alert", style: { fontSize: 12, color: "#e05a5a" } }, loadError),
+        ...goalChildren, ...versionChildren,
+        // i18n-keep(category-a)：回收站空态明确覆盖任务与版本。
+        data.goals.length === 0 && data.versions.length === 0 && !loadError && h("div", { key: "empty", style: { opacity: 0.6, fontSize: 12, padding: "6px 0" } }, archiveView ? "归档是空的。主动归档的任务会显示在这里，可随时恢复。" : "回收站是空的。移出的任务与版本会显示在这里，可随时恢复。"),
+        msg && h("div", { key: "msg", style: { fontSize: 11, color: msg.indexOf("❌") === 0 ? "#e05a5a" : "#3ecf8e" } }, msg),
+      ],
+    });
+}
+
+function ArchiveLane(props) {
+  return h(TrashLane, { ...props, collection: "archive" });
 }
 
 // ---------------------------------------------------------------------------
@@ -1580,10 +2066,20 @@ function LanePromptEditor(props) {
 // ---------------------------------------------------------------------------
 const AP_LINK_KINDS = {
   // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-  start: { label: "开始连接", color: "#4c8dff", hint: "前者交付后后者才开始" },
-  end: { label: "结束连接", color: "#e0a53a", hint: "后者收尾依赖前者" },
-  mid: { label: "实时协作", color: "#3ecf8e", hint: "两者实时同步协作" },
+  start: { label: "结束→开始（兼容）", color: "#4c8dff", hint: "兼容旧数据：前者交付后后者才开始" },
+  end: { label: "结束→开始", color: "#e0a53a", hint: "前者交付并通过验收后，后者才开始" },
+  start_to_start: { label: "开始→开始", color: "#54b5ff", hint: "前者开始执行后，后者即可同时开始" },
+  mid: { label: "实时协作", color: "#3ecf8e", hint: "协作组并发启动，建立独立小队" },
 };
+
+function resolveLinkPorts(first, second) {
+  if (!first?.id || !second?.id || first.id === second.id) return null;
+  if (first.kind === "mid" && second.kind === "mid") return { from: first.id, to: second.id, kind: "mid" };
+  if (first.kind === "start" && second.kind === "start") return { from: first.id, to: second.id, kind: "start_to_start" };
+  if (first.kind === "end" && second.kind === "start") return { from: first.id, to: second.id, kind: "end" };
+  if (first.kind === "start" && second.kind === "end") return { from: second.id, to: first.id, kind: "end" };
+  return null;
+}
 
 function LinksLayer(props) {
   const workspace = props?.workspace ?? null;
@@ -1596,26 +2092,49 @@ function LinksLayer(props) {
   const [pending, setPending] = React.useState(null); // { id, kind }
   const [tick, setTick] = React.useState(0);
   const [msg, setMsg] = React.useState("");
+  const [busy, setBusy] = React.useState(false);
+  const ownerRef = React.useRef(null);
+  if (!ownerRef.current || ownerRef.current.workspace !== workspace) ownerRef.current = { workspace, active: true, sequence: 0, busy: false };
+  const owner = ownerRef.current;
+  const current = () => owner.active && ownerRef.current === owner;
   // [v0.27] 连线体验（问题 14）：光标位置（预览线）、悬停卡片（高亮 + 锚点提示）、悬停连线（擦除提示）
   const [pointer, setPointer] = React.useState(null);       // { x, y } 视口坐标
   const [hoverCard, setHoverCard] = React.useState(null);   // { id, kind }
   const [hoverLink, setHoverLink] = React.useState(null);   // 被悬停的连线 id
+  const [connectionListOpen, setConnectionListOpen] = React.useState(false);
   const hoverElRef = React.useRef(null);                    // 被临时高亮的卡片元素 + 其原始样式（还原用）
   const rafRef = React.useRef(0);                           // 挂起的 rAF（节流光标）
   const ptrRef = React.useRef(null);                        // rAF 内读取的最新光标
 
   const load = React.useCallback(() => {
     if (!workspace) return;
+    const sequence = ++owner.sequence;
     fetch("/api/dsh-graph-autopilot/links", {
       method: "POST", credentials: "same-origin",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ workspace, action: "list" }),
     })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => { if (d?.ok) setLinks(Array.isArray(d.links) ? d.links : []); })
-      .catch(() => {});
+      .then((r) => r.ok ? r.json() : r.json().catch(() => ({})).then((d) => ({ ...d, ok: false, httpStatus: r.status })))
+      // i18n-keep(category-a)：连线请求失败和连接清单为本插件既有中文界面文案。
+      .then((d) => {
+        if (!current() || sequence !== owner.sequence) return;
+        if (!d?.ok) { setMsg("❌ 连线读取失败" + (d?.error ? `：${d.error}` : "，请刷新重试")); return; }
+        setLinks(Array.isArray(d.links) ? d.links : []);
+        setMsg((previous) => previous.startsWith("❌ 连线读取失败") ? "" : previous);
+      })
+      .catch(() => { if (current() && sequence === owner.sequence) setMsg("❌ 连线读取失败，请刷新重试"); });
   }, [workspace]);
 
+  React.useEffect(() => {
+    owner.active = true; setLinks([]); setPending(null); setMode("idle"); setMsg(""); setBusy(false); setConnectionListOpen(false);
+    return () => { owner.active = false; };
+  }, [workspace]);
+  React.useEffect(() => {
+    if (mode === "idle") return;
+    const cancel = e => { if (e.key === "Escape") { setPending(null); setMode("idle"); } };
+    document.addEventListener("keydown", cancel);
+    return () => document.removeEventListener("keydown", cancel);
+  }, [mode]);
   React.useEffect(() => { load(); }, [load]);
   React.useEffect(() => {
     const h = () => load();
@@ -1647,8 +2166,8 @@ function LinksLayer(props) {
   };
   const anchor = (rect, kind, side) => {
     if (!rect) return null;
-    if (kind === "start") return side === "from" ? { x: rect.left + rect.width / 2, y: rect.top } : { x: rect.left + rect.width / 2, y: rect.bottom };
-    if (kind === "end") return side === "from" ? { x: rect.left + rect.width / 2, y: rect.bottom } : { x: rect.left + rect.width / 2, y: rect.top };
+    if (kind === "start") return { x: rect.left + rect.width / 2, y: rect.top };
+    if (kind === "end") return { x: rect.left + rect.width / 2, y: rect.bottom };
     return side === "from" ? { x: rect.right, y: rect.top + rect.height / 2 } : { x: rect.left, y: rect.top + rect.height / 2 };
   };
 
@@ -1677,6 +2196,39 @@ function LinksLayer(props) {
       el.style.boxShadow = "0 0 0 2px " + color + "aa, 0 0 18px " + color + "99";
     } catch { /* 元素已卸载 */ }
   }
+  // i18n-keep(category-a)：连线清单的「定位任务」提示沿用本插件既有中文界面文案，不新增 i18n 词条。
+  const focusGoal = (id) => {
+    if (!id || typeof document === "undefined") return;
+    const selector = `[data-goal-id="${String(id).replace(/"/g, '\\"')}"]`;
+    const highlight = (el) => {
+      if (!current()) return;
+      try { el.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" }); } catch { try { el.scrollIntoView(); } catch {} }
+      const old = { outline: el.style.outline, outlineOffset: el.style.outlineOffset, boxShadow: el.style.boxShadow };
+      const color = "#54b5ff";
+      el.style.outline = `2px solid ${color}`;
+      el.style.outlineOffset = "3px";
+      el.style.boxShadow = `0 0 0 3px ${color}66, 0 0 20px ${color}88`;
+      setMsg(`已定位任务 ${id}`);
+      setTimeout(() => { try { el.style.outline = old.outline; el.style.outlineOffset = old.outlineOffset; el.style.boxShadow = old.boxShadow; } catch {} }, 1400);
+    };
+    const el = document.querySelector(selector);
+    if (el) { highlight(el); return; }
+    // i18n-keep(category-a)：沿用连接清单已有的中文定位失败提示。
+    if (typeof props.onFocusGoal !== "function") { setMsg(`⚠️ 看板中暂时找不到任务 ${id}`); return; }
+    // Use the board's search navigation to reveal another narrow-screen lane
+    // or a temporarily hidden/collapsed goal without changing saved filters.
+    props.onFocusGoal(String(id));
+    let attempts = 0;
+    const locate = () => {
+      if (!current()) return;
+      const target = document.querySelector(selector);
+      if (target) { highlight(target); return; }
+      if (++attempts < 20) { setTimeout(locate, 100); return; }
+      // i18n-keep(category-a)：沿用连接清单已有的中文定位失败提示。
+      setMsg(`⚠️ 看板中暂时找不到任务 ${id}`);
+    };
+    setTimeout(locate, 100);
+  };
   // rAF 节流（无 requestAnimationFrame 的极早期环境退化为 ~16ms 定时器）
   const raf = (cb) => (typeof requestAnimationFrame === "function" ? requestAnimationFrame(cb) : setTimeout(cb, 16));
   const caf = (id) => { try { if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(id); } catch { /* ignore */ } try { clearTimeout(id); } catch { /* ignore */ } };
@@ -1713,14 +2265,41 @@ function LinksLayer(props) {
   // [v0.27] 连线几何只在 links/tick 变化时重算（光标移动不再反复重测 DOM）
   const paths = React.useMemo(() => {
     const out = [];
+    const route = (l, ra, rb) => {
+      if (!ra || !rb) return null;
+      const targetBelow = rb.top >= ra.top + Math.max(8, ra.height * 0.42);
+      const targetAbove = ra.top >= rb.top + Math.max(8, rb.height * 0.42);
+      if (l.kind === "start_to_start") {
+        const a = { x: ra.left + ra.width / 2, y: ra.top }, b = { x: rb.left + rb.width / 2, y: rb.top };
+        const archY = Math.min(ra.top, rb.top) - Math.max(18, Math.min(48, Math.abs(b.x - a.x) * 0.15));
+        return { a, b, d: `M ${a.x} ${a.y} C ${a.x} ${archY}, ${b.x} ${archY}, ${b.x} ${b.y}` };
+      }
+      if (l.kind === "mid") {
+        if (!targetBelow && !targetAbove) {
+          const right = { x: ra.right, y: ra.top + ra.height / 2 }, left = { x: rb.left, y: rb.top + rb.height / 2 };
+          const dx = Math.max(28, Math.abs(left.x - right.x) * 0.42);
+          return { a: right, b: left, d: `M ${right.x} ${right.y} C ${right.x + dx} ${right.y}, ${left.x - dx} ${left.y}, ${left.x} ${left.y}` };
+        }
+        const side = Math.max(ra.right, rb.right) + 24;
+        const a = { x: ra.right, y: ra.top + ra.height / 2 }, b = { x: rb.right, y: rb.top + rb.height / 2 };
+        return { a, b, d: `M ${a.x} ${a.y} L ${side} ${a.y} L ${side} ${b.y} L ${b.x} ${b.y}` };
+      }
+      if (targetBelow) {
+        const a = { x: ra.left + ra.width / 2, y: ra.bottom }, b = { x: rb.left + rb.width / 2, y: rb.top };
+        const gap = Math.max(10, Math.min(28, (b.y - a.y) * 0.42));
+        const y = a.y + gap;
+        return { a, b, d: `M ${a.x} ${a.y} L ${a.x} ${y} L ${b.x} ${y} L ${b.x} ${b.y}` };
+      }
+      // 回折和同行均保持结束→开始端口，绕过目标侧边再从顶部进入。
+      const a = { x: ra.left + ra.width / 2, y: ra.bottom }, b = { x: rb.left + rb.width / 2, y: rb.top };
+      const side = ra.right < rb.left ? (ra.right + rb.left) / 2 : rb.right < ra.left ? (rb.right + ra.left) / 2 : Math.max(ra.right, rb.right) + 18;
+      const y = a.y + 14, top = b.y - 14;
+      return { a, b, d: `M ${a.x} ${a.y} L ${a.x} ${y} L ${side} ${y} L ${side} ${top} L ${b.x} ${top} L ${b.x} ${b.y}` };
+    };
     for (const l of links) {
-      const a = anchor(cardRect(l.from), l.kind, "from");
-      const b = anchor(cardRect(l.to), l.kind, "to");
-      if (!a || !b) continue;
-      const c1 = { x: a.x, y: a.y + (l.kind === "start" ? -40 : l.kind === "end" ? 40 : 0) };
-      const c2 = { x: b.x, y: b.y + (l.kind === "start" ? 40 : l.kind === "end" ? -40 : 0) };
-      if (l.kind === "mid") { c1.x = a.x + 40; c2.x = b.x - 40; }
-      out.push({ ...l, a, b, d: `M ${a.x} ${a.y} C ${c1.x} ${c1.y}, ${c2.x} ${c2.y}, ${b.x} ${b.y}`, color: AP_LINK_KINDS[l.kind].color });
+      const geometry = route(l, cardRect(l.from), cardRect(l.to));
+      if (!geometry) continue;
+      out.push({ ...l, ...geometry, color: AP_LINK_KINDS[l.kind]?.color ?? AP_LINK_KINDS.start.color });
     }
     return out;
   }, [links, tick]);
@@ -1760,24 +2339,30 @@ function LinksLayer(props) {
       }
       e.preventDefault(); // 拦住卡片原有 onClick（仅当点在目标卡片上）
       e.stopPropagation();
+      if (owner.busy || !current()) return;
       const id = el.getAttribute("data-goal-id");
       const rect = el.getBoundingClientRect();
       const rel = (e.clientY - rect.top) / Math.max(1, rect.height);
       const kind = rel < 0.33 ? "start" : rel > 0.66 ? "end" : "mid";
       if (!pending) { setPending({ id, kind }); setMsg(`起点 ${id}（${AP_LINK_KINDS[kind].label}）→ 再点终点`); return; }
       if (pending.id === id) { setPending(null); setMsg("已取消起点选择"); return; }
-      const body = { workspace, action: "add", from: pending.id, to: id, kind: pending.kind };
+      const resolved = resolveLinkPorts(pending, { id, kind });
+      // i18n-keep(category-a)：明确兼容端口，避免中部误点形成实时连接。
+      if (!resolved) { setMsg("请选择结束→开始，或中部→中部实时协作；Esc 退出"); return; }
+      const body = { workspace, action: "add", ...resolved };
+      owner.busy = true; ++owner.sequence; setBusy(true);
       fetch("/api/dsh-graph-autopilot/links", { method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })
         .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
         .then(({ ok, d }) => {
+          if (!current()) return;
           // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-          if (!ok) { setMsg("❌ " + (d?.error ?? "连线失败")); return; }
+          if (!ok || d?.ok === false) { setMsg("❌ " + (d?.error ?? "连线失败")); return; }
           setLinks(Array.isArray(d.links) ? d.links : []);
-          setMsg(`✅ 已建立 ${AP_LINK_KINDS[pending.kind].label}：${pending.id} → ${id}`);
+          setMsg(`✅ 已建立 ${AP_LINK_KINDS[resolved.kind].label}：${resolved.from} → ${resolved.to}`);
           window.dispatchEvent(new CustomEvent("autopilot:links-changed"));
         })
-        .catch((e2) => setMsg("❌ " + (e2?.message ?? "网络错误")))
-        .finally(() => setPending(null));
+        .catch((e2) => { if (current()) setMsg("❌ " + (e2?.message ?? "网络错误")); })
+        .finally(() => { if (current()) { owner.busy = false; setBusy(false); setPending(null); } });
     };
     document.addEventListener("click", onClickDoc, true);
     document.addEventListener("mousemove", onLayerMove, true);
@@ -1794,6 +2379,8 @@ function LinksLayer(props) {
 
   const erase = (id, e) => {
     e.stopPropagation();
+    if (!current() || owner.busy) return;
+    owner.busy = true; ++owner.sequence; setBusy(true);
     fetch("/api/dsh-graph-autopilot/links", {
       method: "POST", credentials: "same-origin",
       headers: { "content-type": "application/json" },
@@ -1801,14 +2388,17 @@ function LinksLayer(props) {
     })
       .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
       .then(({ ok, d }) => {
+        if (!current()) return;
         // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-        if (!ok) { setMsg("❌ " + (d?.error ?? "删除失败")); return; }
+        if (!ok || d?.ok === false) { setMsg("❌ " + (d?.error ?? "删除失败")); return; }
         setLinks(Array.isArray(d.links) ? d.links : []);
         setHoverLink((cur) => (cur === id ? null : cur)); // [v0.27] 被删的线不能继续悬停
         setMsg("🧽 已擦除一条连线");
         window.dispatchEvent(new CustomEvent("autopilot:links-changed"));
       })
-      .catch(() => {});
+      // i18n-keep(category-a)：擦除失败可见且解除忙状态。
+      .catch(() => { if (current()) setMsg("❌ 擦除失败，请重试"); })
+      .finally(() => { if (current()) { owner.busy = false; setBusy(false); } });
   };
 
   if (!workspace) return null;
@@ -1835,18 +2425,31 @@ function LinksLayer(props) {
 
   // [v0.26] 工具条：挂进看板头部工具行（.dg-head，与 刷新/标签筛选/记忆/项目知识库/已归档 同一行）
   const toolbarEl = h("div", {
-    style: { display: "flex", gap: 6, alignItems: "center", padding: "2px 8px", borderRadius: 8, background: "rgba(20,22,27,.55)", border: "1px solid rgba(140,145,155,.4)", fontSize: 11, marginLeft: 8, flexShrink: 0 },
+    className: "dg-links-toolbar",
+    style: { display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center", padding: "6px 8px", borderRadius: 8, background: "rgba(20,22,27,.55)", border: "1px solid rgba(140,145,155,.4)", fontSize: 11, marginLeft: 8, flexShrink: 1, minWidth: 0, maxWidth: "100%", boxSizing: "border-box", overflowWrap: "anywhere" },
   },
     // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
+    // i18n-keep(category-a)：连接清单及其操作按钮保持中文产品术语。
     h("span", { style: { fontWeight: 700 } }, "🔗 连线"),
     h("span", { style: AP_ROW_CHIP }, links.length + " 条"),
     h("button", { style: mode === "link" ? AP_ROW_PRIMARY : AP_ROW_BTN, onClick: () => setMode(mode === "link" ? "idle" : "link") }, mode === "link" ? "✖ 退出连线" : "✏️ 连线"),
     h("button", { style: mode === "erase" ? { ...AP_ROW_PRIMARY, background: "#c0392b", borderColor: "#c0392b" } : AP_ROW_BTN, onClick: () => setMode(mode === "erase" ? "idle" : "erase") }, mode === "erase" ? "✖ 退出擦除" : "🧽 橡皮擦"),
+    h("button", { style: AP_ROW_BTN, "aria-expanded": connectionListOpen, onClick: () => setConnectionListOpen((v) => !v) }, connectionListOpen ? "▴ 收起清单" : "▾ 连接清单"),
     ...Object.entries(AP_LINK_KINDS).map(([k, v]) => h("span", { key: k, title: v.hint, style: { display: "inline-flex", gap: 4, alignItems: "center", opacity: 0.9 } },
       h("span", { style: { width: 12, height: 3, borderRadius: 2, background: v.color, display: "inline-block" } }), v.label)),
-    mode === "link" ? h("span", { style: { opacity: 0.75 } }, "点卡片上部=开始／中部=协作／下部=结束") : null,
-    msg ? h("span", { style: { opacity: 0.9 } }, msg) : null,
-    h("button", { style: AP_ROW_BTN, onClick: () => load() }, "⟳ 刷新"),
+    mode === "link" ? h("span", { style: { opacity: 0.75 } }, "结束→开始：等交付后推进；开始→开始：同时起跑；中部→中部：实时并发；Esc 退出") : null,
+    // i18n-keep(category-a)：连接清单里的来源、目标、类型和删除/空态文本为中文界面文案。
+    connectionListOpen ? h("div", { role: "region", "aria-label": "连接清单", style: { display: "flex", flexBasis: "100%", flexWrap: "wrap", gap: 4, maxHeight: "min(28vh, 240px)", overflowY: "auto", alignContent: "flex-start", boxSizing: "border-box", minWidth: 0, paddingTop: 4, borderTop: "1px solid rgba(255,255,255,.12)" } },
+      links.length ? links.map((l) => h("span", { key: l.id, style: { display: "inline-flex", alignItems: "center", gap: 4, padding: "3px 6px", borderRadius: 6, background: "rgba(0,0,0,.24)" } },
+        h("button", { type: "button", style: { ...AP_ROW_BTN, padding: "2px 5px", minHeight: 24, color: AP_LINK_KINDS[l.kind]?.color ?? "#fff" }, title: `定位任务 ${l.from}`, onClick: () => focusGoal(l.from) }, l.from),
+        h("span", { style: { opacity: .7 } }, "→"),
+        h("button", { type: "button", style: { ...AP_ROW_BTN, padding: "2px 5px", minHeight: 24, color: AP_LINK_KINDS[l.kind]?.color ?? "#fff" }, title: `定位任务 ${l.to}`, onClick: () => focusGoal(l.to) }, l.to),
+        h("span", { style: { opacity: .72 } }, AP_LINK_KINDS[l.kind]?.label ?? l.kind),
+        h("button", { type: "button", "aria-label": `删除连接 ${l.from} 到 ${l.to}`, style: { ...AP_ROW_BTN, padding: "2px 6px", minHeight: 24 }, disabled: busy, onClick: (e) => erase(l.id, e) }, "删除")
+      )) : h("span", { style: { opacity: .7 } }, "暂无连接")) : null,
+    msg ? h("span", { role: "status", style: { opacity: 0.9 } }, msg) : null,
+    // i18n-keep(category-a)：刷新和处理中状态沿用本插件中文操作文案。
+    h("button", { style: AP_ROW_BTN, disabled: busy, onClick: () => load() }, busy ? "处理中…" : "⟳ 刷新"),
   );
   const headEl = (typeof document !== "undefined") ? document.querySelector(".dg-head") : null;
   const toolbarNode = (headEl && typeof ReactDOM !== "undefined" && ReactDOM && typeof ReactDOM.createPortal === "function")
@@ -1855,19 +2458,26 @@ function LinksLayer(props) {
 
   return h("div", {
     "data-ap-links-layer": "",
-    style: { position: "fixed", inset: 0, zIndex: 6, pointerEvents: "none" },
+    style: { position: "fixed", inset: 0, zIndex: 0, pointerEvents: "none" },
   },
     h("svg", { width: "100%", height: "100%", style: { position: "absolute", inset: 0, pointerEvents: "none" } },
       h("defs", null,
-        ...["start", "end", "mid"].map((k) => h("marker", {
+        h("mask", { id: "ap-card-content-mask", maskUnits: "userSpaceOnUse", x: 0, y: 0, width: window.innerWidth, height: window.innerHeight },
+          h("rect", { width: "100%", height: "100%", fill: "white" }),
+          ...Array.from(document.querySelectorAll("[data-goal-id]")).map((el, index) => {
+            const r = el.getBoundingClientRect();
+            return h("rect", { key: index, x: r.left + 1, y: r.top + 1, width: Math.max(0, r.width - 2), height: Math.max(0, r.height - 2), rx: 8, fill: "black" });
+          })),
+        ...Object.keys(AP_LINK_KINDS).map((k) => h("marker", {
           key: k, id: "ap-arrow-" + k, viewBox: "0 0 10 10", refX: 9, refY: 5,
           markerWidth: 6, markerHeight: 6, orient: "auto-start-reverse",
-        }, h("path", { d: "M 0 0 L 10 5 L 0 10 z", fill: AP_LINK_KINDS[k].color })))),
+        }, h("path", { d: "M 0 0 L 10 5 L 0 10 z", fill: (AP_LINK_KINDS[k] || AP_LINK_KINDS.start).color })))),
       paths.map((p) => {
         const hovered = mode === "erase" && hoverLink === p.id; // [v0.27] 橡皮擦悬停：加粗 + 变红
         return h("path", {
           key: p.id,
           d: p.d,
+          mask: "url(#ap-card-content-mask)",
           stroke: hovered ? "#ff6b6b" : p.color,
           strokeWidth: mode === "erase" ? (hovered ? 6 : 3) : 2,
           strokeDasharray: p.kind === "mid" ? "6 4" : undefined,
@@ -1897,7 +2507,7 @@ function LinksLayer(props) {
       })(),
       // [v0.27] 预览线：已选起点 → 光标 / 吸附锚点（虚线，同色）
       preview && h("path", {
-        d: preview.d, stroke: preview.color, strokeWidth: 2, strokeDasharray: "6 4", fill: "none",
+        d: preview.d, mask: "url(#ap-card-content-mask)", stroke: preview.color, strokeWidth: 2, strokeDasharray: "6 4", fill: "none",
         opacity: 0.9, style: { pointerEvents: "none" },
       }),
       // [v0.27] 悬停卡片的三个锚点小圆点，并高亮「当前鼠标所在部位会选中的类型」

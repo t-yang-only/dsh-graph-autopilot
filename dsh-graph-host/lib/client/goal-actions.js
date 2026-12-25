@@ -7,49 +7,70 @@
         .filter((l) => l);
       const storeKey = "dsh-graph.crit." + props.goalId;
       const readChecked = () => {
-        try { return JSON.parse(localStorage.getItem(storeKey) ?? "[]"); } catch { return []; }
+        try { const value = JSON.parse(localStorage.getItem(storeKey) ?? "[]"); return Array.isArray(value) ? value : []; } catch { return []; }
       };
       const [checked, setChecked] = React.useState(readChecked);
       const [fbIdx, setFbIdx] = React.useState(-1);
       const [fbText, setFbText] = React.useState("");
       const [fbNote, setFbNote] = React.useState(null);
+      const [syncing, setSyncing] = React.useState(false);
+      const syncingRef = React.useRef(false);
+      const ownerRef = React.useRef(null);
+      if (!ownerRef.current || ownerRef.current.key !== storeKey) ownerRef.current = { key: storeKey, active: true };
+      const owner = ownerRef.current;
+      const isCurrent = () => ownerRef.current === owner && owner.active;
+      React.useEffect(() => {
+        owner.active = true; setChecked(readChecked()); setFbIdx(-1); setFbText(""); setFbNote(null);
+        return () => { owner.active = false; };
+      }, [storeKey]);
       const { session } = useBoundSession(props.att?.parent_session_id ?? null, props.att?.child_id ?? null);
       if (!items.length) return null;
-      const toggle = (line) => {
+      const toggle = async (line) => {
+        if (syncingRef.current) return;
+        const syncUrl = graphUrl("/api/dsh-graph/criteria-checked", {}, props.workspace);
+        const acceptUrl = graphUrl("/api/dsh-graph/accept", {}, props.workspace);
+        // i18n-keep(category-a)：未知工作区时拒绝写入，避免回落到宿主默认项目。
+        if (!syncUrl || !acceptUrl) { setFbNote("⚠️ 未确定工作区，无法同步判据"); return; }
+        syncingRef.current = true; setSyncing(true);
         const next = checked.includes(line) ? checked.filter((t) => t !== line) : [...checked, line];
         setChecked(next);
         try { localStorage.setItem(storeKey, JSON.stringify(next)); } catch {}
         window.dispatchEvent(new Event("dsh-graph.criteria-changed"));
-        // [v0.20] 判据打勾同步到服务端：自动裁决（打回/接受）以服务端记录为准
         try {
-          fetch("/api/dsh-graph/criteria-checked", {
+          const sync = await fetch(syncUrl, {
             method: "POST", credentials: "same-origin",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({ goal: props.goalId, checked: next }),
-          }).catch(() => {});
-        } catch { /* 同步失败不影响勾选 */ }
-        // [v0.20] 确认列自动裁决（负责人要求）：
-        //   ① 全部判据打勾 + 目标处于 review → 自动接受，直接进入交付；
-        //   ② 未全部完成 → 就地写明「未完成原因」（缺哪几条）；
-        //   ③ 该目标若正处于自动驾驶行内（reviewMode=auto 的自动运行），缺判据由宿主侧打回执行层继续改。
-        try {
+          });
+          const synced = await sync.json();
+          if (!sync.ok || !synced?.ok) throw new Error(synced?.error ?? "HTTP " + sync.status);
+          if (!isCurrent()) return;
+          // Synchronize first; non-force acceptance only requests supervisor review.
           const inReview = String(props.status ?? "") === "review";
           const all = items.every((t) => next.includes(t));
           if (inReview && all) {
-            fetch("/api/dsh-graph/accept", {
+            const response = await fetch(acceptUrl, {
               method: "POST", credentials: "same-origin",
               headers: { "content-type": "application/json" },
               body: JSON.stringify({ goal: props.goalId }),
-            })
-              .then((r) => r.json().then((x) => ({ ok: r.ok, x })))
-              // i18n-keep(category-a)：本处新增的用户可见 UI 文案按要求直接使用中文（不新增 i18n 词条）。
-              .then(({ ok, x }) => setFbNote(ok && x?.ok ? "✅ 判据全部满足，已自动接受并进入交付" : ("⚠️ 自动接受未成功：" + (x?.error ?? "未知错误"))))
-              .catch(() => setFbNote("⚠️ 自动接受网络失败（可手动批量接受）"));
+            });
+            const result = await response.json();
+            if (!isCurrent()) return;
+            if (!response.ok || !(result?.pending || result?.ok)) throw new Error(result?.error ?? "HTTP " + response.status);
+            // i18n-keep(category-a)：明确区分发起复核和完成交付，避免成功请求误报失败。
+            setFbNote(result.pending ? "✅ 判据已同步，已发起交付复核请求，等待主管复核" : "✅ 判据已同步，接受请求已完成");
+            props.onRefresh?.();
           } else if (inReview && !all) {
             const missing = items.filter((t) => !next.includes(t));
+            // i18n-keep(category-a)：同步成功后的未完成判据摘要。
             setFbNote("⏳ 未完成 " + missing.length + " 条判据：" + missing.slice(0, 2).join(" / ") + (missing.length > 2 ? " …" : ""));
           }
-        } catch { /* 自动裁决异常不影响勾选本身 */ }
+        } catch (error) {
+          // i18n-keep(category-a)：同步/复核失败可见，保留本地勾选草稿供重试。
+          if (isCurrent()) setFbNote("⚠️ 判据同步或复核请求失败：" + (error?.message ?? error));
+        } finally {
+          syncingRef.current = false; if (isCurrent()) setSyncing(false);
+        }
       };
       const sendFb = async (criterion) => {
         const t = fbText.trim();
@@ -100,7 +121,7 @@
                 toggle(line);
               },
             },
-              h("input", { type: "checkbox", checked: done, onChange: () => toggle(line),
+              h("input", { type: "checkbox", checked: done, disabled: syncing, onChange: () => toggle(line),
                            onClick: (e) => e.stopPropagation(),
                            onKeyDown: (e) => { if (e.key === "Enter") { e.preventDefault(); toggle(line); } },
                            style: { flexShrink: 0, cursor: "pointer", marginTop: 2, width: 20, height: 20 } }),

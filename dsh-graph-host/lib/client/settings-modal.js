@@ -117,6 +117,10 @@
       const [mgrBusy, setMgrBusy] = React.useState(false);
       const [mgrNote, setMgrNote] = React.useState(null); // {kind:"ok"|"err", text}
       const [laneDraft, setLaneDraft] = React.useState({}); // [v0.27] 按泳道选模型的草稿（原在自动驾驶面板，迁移至此）
+      const requestScopeRef = React.useRef(null);
+      if (!requestScopeRef.current || requestScopeRef.current.workspace !== props.workspace) requestScopeRef.current = { workspace: props.workspace, active: true, reading: 0, writing: false };
+      const requestScope = requestScopeRef.current;
+      const isCurrent = () => requestScopeRef.current === requestScope && requestScope.active;
       // 无提示模式（与自动驾驶面板共用存储键与开关函数；typeof 守卫：单测沙箱里 autopilot 模块未加载）
       const [noHints, setNoHints] = React.useState(() => (typeof apNoHintsOn === "function" ? apNoHintsOn() : false));
       // 泳道 key → 中文标签（默认/部署/交互/后端/独立目标/草稿）
@@ -129,8 +133,9 @@
       const DG_AP_INPUT_STYLE = { background: "#20222a", color: "#e6e6e6", border: "1px solid rgba(140,145,155,.55)", borderRadius: 4, padding: "2px 6px", fontSize: 12, boxSizing: "border-box", minWidth: 0 };
       const DG_AP_OPTION_STYLE = { background: "#20222a", color: "#e6e6e6" };
       const mgrSet = (patch) => {
+        if (requestScope.writing) return Promise.resolve(null);
         if (!props?.workspace) { setMgrNote({ kind: "err", text: "未确定工作区，无法保存评审/泳道模型设置" }); return Promise.resolve(null); }
-        setMgrBusy(true); setMgrNote(null);
+        requestScope.writing = true; setMgrBusy(true); setMgrNote(null);
         return fetch("/api/dsh-graph-autopilot/manager", {
           method: "POST", credentials: "same-origin",
           headers: { "content-type": "application/json" },
@@ -138,17 +143,19 @@
         })
           .then((r) => r.json().then((d) => ({ ok: r.ok, d })).catch(() => ({ ok: r.ok, d: {} })))
           .then(({ ok, d }) => {
+            if (!isCurrent()) return null;
             if (!ok || !d?.ok) { setMgrNote({ kind: "err", text: "保存失败：" + (d?.error ?? "未知错误") }); return d; }
             setMgr((m) => ({ ...(m ?? {}), ...d }));
             setMgrNote({ kind: "ok", text: "✅ 已保存" });
             return d;
           })
-          .catch((e) => { setMgrNote({ kind: "err", text: "保存失败：" + String(e?.message ?? e) }); return null; })
-          .finally(() => setMgrBusy(false));
+          .catch((e) => { if (isCurrent()) setMgrNote({ kind: "err", text: "保存失败：" + String(e?.message ?? e) }); return null; })
+          .finally(() => { requestScope.writing = false; if (isCurrent()) setMgrBusy(false); });
       };
       // [v0.27] 打开弹窗时读取 manager 现状（reviewMode / laneModels 等）；工作区变化时重读
       React.useEffect(() => {
         if (!props?.workspace) return undefined;
+        setMgr(null); setMgrNote(null); setMgrBusy(false); setLaneDraft({});
         let alive = true;
         fetch("/api/dsh-graph-autopilot/manager", {
           method: "POST", credentials: "same-origin",
@@ -178,7 +185,8 @@
       // 保存成功路径直接走 props.onClose?.() 不经此函数（不二次弹窗）。
       const requestClose = () => {
         if (saving) { setNote({ kind: "err", text: dgT("common.saving") }); return; }
-        if (settingsDraftIsDirty(baselineRef.current, form, refreshIntervalInput)) {
+        if (mgrBusy) { setNote({ kind: "err", text: dgT("common.saving") }); return; }
+        if (Object.keys(laneDraft).length || settingsDraftIsDirty(baselineRef.current, form, refreshIntervalInput)) {
           if (!window.confirm(dgT("settings.discardDirtyConfirm"))) return;
         }
         props.onClose?.();
@@ -213,20 +221,26 @@
       };
       const setPromptValue = (key, value) => set(["prompt_overrides", key, "value"], value);
 
-      const load = async () => {
+      const load = React.useCallback(async () => {
+        const sequence = ++requestScope.reading;
+        const isLatest = () => isCurrent() && requestScope.reading === sequence;
         setLoading(true); setError(null);
         try {
-          const r = await fetch(graphUrl("/api/dsh-graph/settings"));
+          const r = await fetch(graphUrl("/api/dsh-graph/settings", {}, props.workspace));
           const data = await r.json();
+          if (!isLatest()) return;
           if (!r.ok) throw new Error(data?.error || (dgT("drag.requestFail") + " " + r.status));
           setForm(data);
           setConfigFile(data.configFile ?? null);
           baselineRef.current = normalizeSettingsDraft(data, String(getRefreshInterval()));
         } catch (e) {
-          setError(dgT("settings.loadFail") + String(e?.message ?? e));
-        } finally { setLoading(false); }
-      };
-      React.useEffect(() => { load(); }, []);
+          if (isLatest()) setError(dgT("settings.loadFail") + String(e?.message ?? e));
+        } finally { if (isLatest()) setLoading(false); }
+      }, [props.workspace]);
+      React.useEffect(() => {
+        requestScope.active = true; setForm(null); setNote(null); setConfigFile(null); baselineRef.current = null;
+        load(); return () => { requestScope.active = false; };
+      }, [load]);
       // 目录化 select（与 settings.js g-133 同源）：挂载时用同 scope 的 gConnectionApi/loadHostCatalog
       // 读取当前 Host 的 llm.providers/llm.models 合法目录（g-215 探测链：优先 0.1.2-alpha.2 新版 RPC，回退 0.1.1-rc 旧版）。
       // RPC 缺失/失败时目录状态置 unavailable，降级为「提示 + 保留已存值」，不阻止保存。
@@ -257,12 +271,13 @@
         // g-333：载荷构造抽到模块级 buildSettingsPatch（同上），三态口径与草稿归一化同源。
         const patch = buildSettingsPatch(form);
         try {
-          const r = await fetch(graphUrl("/api/dsh-graph/settings"), {
+          const r = await fetch(graphUrl("/api/dsh-graph/settings", {}, props.workspace), {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify(patch),
           });
           const data = await r.json();
+          if (!isCurrent()) return;
           if (!r.ok) throw new Error(data?.error || (dgT("settings.saveFail") + " " + r.status));
           // g-259：刷新间隔后置生效——仅在 POST 成功 (r.ok) 后持久化到 localStorage 并广播事件
           // （非法值或 <5s 自动纠偏为 5s，前置校验失败或 POST 异常时绝不改写本地配置与广播）
@@ -275,8 +290,8 @@
           props.onSaved?.();
           props.onClose?.();
         } catch (e) {
-          setNote({ kind: "err", text: dgT("settings.saveFail") + String(e?.message ?? e) });
-        } finally { setSaving(false); }
+          if (isCurrent()) setNote({ kind: "err", text: dgT("settings.saveFail") + String(e?.message ?? e) });
+        } finally { if (isCurrent()) setSaving(false); }
       };
 
       if (loading) {

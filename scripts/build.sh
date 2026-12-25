@@ -94,8 +94,18 @@ cp dsh-graph-host/supervisor-guide.en.md dist/supervisor-guide.en.md
 
 # 从 dsh-graph-host/package.json 生成 dist/package.json：
 # 移除 scripts（构建已在仓库根完成），添加 main 和 exports（指向 dist 内产物）
-node -e '
-  const src = JSON.parse(require("fs").readFileSync("dsh-graph-host/package.json", "utf8"));
+# Native Windows installations expose node.exe to WSL while plain `node` may
+# be absent. Resolve once so package manifest generation works on both shells.
+NODE_BIN="${NODE_BIN:-$(command -v node || command -v node.exe || true)}"
+if [ -z "$NODE_BIN" ]; then echo "构建失败：找不到 node/node.exe" >&2; exit 127; fi
+SRC_PACKAGE="$REPO_ROOT/dsh-graph-host/package.json"
+OUT_PACKAGE="$STAGE_DIST/package.json"
+if [[ "$NODE_BIN" == *node.exe ]]; then
+  SRC_PACKAGE="$(wslpath -w "$SRC_PACKAGE")"
+  OUT_PACKAGE="$(wslpath -w "$OUT_PACKAGE")"
+fi
+"$NODE_BIN" -e '
+  const src = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
   delete src.scripts;
   src.main = "index.js";
   src.exports = {
@@ -104,8 +114,8 @@ node -e '
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   };
-  require("fs").writeFileSync("dist/package.json", JSON.stringify(src, null, 2) + "\n");
-'
+  require("fs").writeFileSync(process.argv[2], JSON.stringify(src, null, 2) + "\n");
+' "$SRC_PACKAGE" "$OUT_PACKAGE"
 cd "$REPO_ROOT"
 
 echo ""

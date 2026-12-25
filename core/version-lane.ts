@@ -147,7 +147,7 @@ function updateGoalsVersionField(root: string, slug: string, newSlug: string): v
  *  事件先行：先写事件，再创建目录和文件；若事件写入失败则不创建任何内容。 */
 export function createVersion(
   root: string,
-  opts: { slug: string; name?: string; actor: string },
+  opts: { slug: string; name?: string; actor: string; temporary?: boolean; laneDescription?: string },
 ): { slug: string; name: string } {
   const slug = opts.slug.trim();
   if (!slug) throw new GraphError("版本 slug 不能为空");
@@ -170,6 +170,7 @@ export function createVersion(
     status: "planning",
     created_at: createdAt,
     implicit: false,
+    temporary: opts.temporary === true,
   };
   appendEvent(root, {
     actor: opts.actor,
@@ -186,8 +187,9 @@ export function createVersion(
     name,
     status: "planning",
     created_at: createdAt,
+    ...(opts.temporary === true ? { temporary: true, lane_description: opts.laneDescription?.trim() || name } : {}),
   };
-  const body = "\n## 范围\n\n（手动创建的版本泳道）\n";
+  const body = `\n## 范围\n\n${opts.laneDescription?.trim() || (opts.temporary === true ? "（AI 临时版本泳道）" : "（手动创建的版本泳道）")}\n`;
   const doc: GoalDoc = { meta, body };
   writeFileSync(join(vdir, "version.md"), serializeDoc(doc), "utf8");
 

@@ -1,11 +1,12 @@
 {
   "name": "dsh-graph",
+  "version": "0.65.188",
   "private": true,
   "type": "module",
   "description": "A DeepSeek Harness plugin for graph-based goal management and kanban visualization.",
   "scripts": {
     "build": "bash scripts/build.sh",
-    "test": "node --test core/tests/*.test.ts",
+    "test": "node scripts/run-tests.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "prepare": "bash scripts/build.sh"
   },

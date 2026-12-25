@@ -39,7 +39,7 @@ This runs `sync-core.sh` (core/*.ts → dist/core/*.js), `build-client.sh` (clie
 ### Verification
 After modifying source and rebuilding:
 1. Run `node --check dist/lib/client.js` to verify syntax
-2. Run the full test suite: `node --test core/tests/*.test.ts`
+2. Run the full test suite: `node scripts/run-tests.mjs` (isolates `DSH_HOME`; direct host harness tests must never use the desktop recovery registry).
 3. Verify pack: `cd dist && pnpm pack --dry-run`
 
 ## Build Isolation（构建隔离：禁止在主树跑实验性构建）
@@ -101,7 +101,7 @@ Examples: `.worktrees/g-125-att-03`, `.worktrees/g-163-att-03`.
 - 仅当调用**实际失败**（daemon unreachable / 超时等）时，再提示负责人手动确认宿主 WebBridge 状态，
   不要反复重试 start_daemon。
 - **截图路径**：WebBridge 截图保存到 Windows 临时目录（如 `C:\Users\...\AppData\Local\Temp\...`），
-  在 WSL 中需通过 `/mnt/c/...` 路径读取（如 `/mnt/c/Users/mingxuan/AppData/Local/Temp/...`）。
+  在 WSL 中需通过 `/mnt/c/...` 路径读取（如 `/mnt/c/Users/<user>/AppData/Local/Temp/...`）。
 
 ## Harness Text-File Editing Notes
 

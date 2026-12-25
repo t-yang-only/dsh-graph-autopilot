@@ -161,7 +161,7 @@ test("g-258 REST API：/api/dsh-graph?lazy=1、/api/dsh-graph/version-goals 与 
       writeHead(code: number, headers?: any) { boardStatusCode = code; },
       end(chunk?: any) { if (chunk) boardResBody = String(chunk); },
     };
-    boardHandler({ method: "GET", url: `/api/dsh-graph?workspace=${encodeURIComponent(ws)}&lazy=1`, headers: {} }, fakeBoardRes);
+    await boardHandler({ method: "GET", url: `/api/dsh-graph?workspace=${encodeURIComponent(ws)}&lazy=1`, headers: {} }, fakeBoardRes);
     assert.equal(boardStatusCode, 200);
     const boardJson = JSON.parse(boardResBody);
     assert.equal(boardJson.lazy, true);

@@ -226,7 +226,8 @@ test("g-363 A3（调用形状，平台无关）：scratch 判定真的走数组�
   try {
     // 替身只拦 execFileSync（视为「已忽略」）；execSync 仍转发给真实 git（rev-parse / worktree list
     // 需要真输出），但记录字符串命令，用于断言 check-ignore **没有**走字符串形式。
-    _gitRunner.execFileSync = ((file: string, args: string[]) => {
+    _gitRunner.execFileSync = ((file: string, args: string[], opts?: any) => {
+      if (args[0] !== "check-ignore") return origFile(file, args, opts);
       fileCalls.push({ file, args });
       return "";
     }) as any;

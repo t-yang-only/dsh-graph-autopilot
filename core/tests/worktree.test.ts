@@ -9,11 +9,17 @@ import { listWorktrees, cleanWorktree, registerWorktreeCandidates, defaultWorktr
 
 function repo() {
   const dir = mkdtempSync(join(tmpdir(), "dsh-worktree-"));
+  gitRepoAt(dir);
+  init(join(dir, ".dsh-graph"));
+  return dir;
+}
+
+function gitRepoAt(dir: string) {
+  mkdirSync(dir, { recursive: true });
   execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
   writeFileSync(join(dir, "README"), "x");
   execFileSync("git", ["add", "."], { cwd: dir });
   execFileSync("git", ["-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "init"], { cwd: dir });
-  init(join(dir, ".dsh-graph"));
   return dir;
 }
 
@@ -219,6 +225,52 @@ test("g-283 非 git 仓库失败即停：enabled=true 时抛 GraphError 拒绝�
   assert.throws(
     () => prepareAttemptWorktree(root, "g-283", "att-003", { enabled: true }),
     /不是 Git 仓库|git 不可用/,
+  );
+});
+
+test("g-371 旁置 Git 根：中文说明黏连路径后仍能恢复唯一代码仓库", () => {
+  const base = mkdtempSync(join(tmpdir(), "dsh-sibling-root-"));
+  const code = gitRepoAt(join(base, "biu"));
+  const root = join(base, ".dsh-graph");
+  init(root);
+  writeFileSync(
+    join(root, "events.jsonl"),
+    JSON.stringify({
+      actor: "test",
+      event: "goal.directive_set",
+      details: { directive: `执行根固定为 ${code}确认真实 Git 根与 HEAD` },
+    }) + "\n",
+  );
+
+  const result = prepareAttemptWorktree(root, "g-371", "att-001", { enabled: true });
+  assert.equal(result.created, true);
+  assert.equal(result.worktree.path, join(code, ".worktrees", "g-371-att-01"));
+  assert.equal(
+    execFileSync("git", ["-C", code, "worktree", "list", "--porcelain"], { encoding: "utf8" })
+      .replace(/\\/g, "/")
+      .includes(result.worktree.path.replace(/\\/g, "/")),
+    true,
+  );
+});
+
+test("g-371 旁置多个 Git 根：证据同时命中时拒绝盲选并保留可诊断错误", () => {
+  const base = mkdtempSync(join(tmpdir(), "dsh-multiple-roots-"));
+  const first = gitRepoAt(join(base, "repo-a"));
+  const second = gitRepoAt(join(base, "repo-b"));
+  const root = join(base, ".dsh-graph");
+  init(root);
+  writeFileSync(
+    join(root, "events.jsonl"),
+    JSON.stringify({
+      actor: "test",
+      event: "goal.directive_set",
+      details: { codeRoot: first, alternateRoot: second },
+    }) + "\n",
+  );
+
+  assert.throws(
+    () => prepareAttemptWorktree(root, "g-371", "att-001", { enabled: true }),
+    /多个可能的 Git 根.*repo-a.*repo-b|多个可能的 Git 根.*repo-b.*repo-a/,
   );
 });
 

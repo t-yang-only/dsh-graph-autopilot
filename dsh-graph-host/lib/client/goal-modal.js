@@ -507,24 +507,41 @@
     function WorktreeCandidates(props) {
       const [items, setItems] = React.useState([]);
       const [note, setNote] = React.useState(null);
-      const load = React.useCallback(() =>
-        fetch(graphUrl("/api/dsh-graph/worktrees", { goal: props.goalId }))
+      const [cleaning, setCleaning] = React.useState(false);
+      const cleaningRef = React.useRef(false);
+      const ownerRef = React.useRef(null);
+      if (!ownerRef.current || ownerRef.current.goal !== props.goalId) ownerRef.current = { goal: props.goalId, active: true, reading: 0 };
+      const owner = ownerRef.current;
+      const isCurrent = () => ownerRef.current === owner && owner.active;
+      const load = React.useCallback(() => {
+        const sequence = ++owner.reading;
+        return fetch(graphUrl("/api/dsh-graph/worktrees", { goal: props.goalId }))
           .then((r) => r.json())
-          .then((x) => setItems(Array.isArray(x.worktrees) ? x.worktrees : []))
-          .catch((e) => setNote(String(e))),
+          .then((x) => { if (isCurrent() && owner.reading === sequence) setItems(Array.isArray(x.worktrees) ? x.worktrees : []); })
+          .catch((e) => { if (isCurrent() && owner.reading === sequence) setNote(String(e)); });
+      },
       [props.goalId]);
-      React.useEffect(() => { load(); }, [load]);
+      React.useEffect(() => { owner.active = true; setItems([]); setNote(null); load(); return () => { owner.active = false; }; }, [load]);
       const clean = async (id) => {
+        if (cleaningRef.current) return;
         if (!window.confirm(dgT("worktree.confirmDelete"))) return;
+        cleaningRef.current = true; setCleaning(true);
         setNote(null);
-        const r = await fetch(graphUrl("/api/dsh-graph/worktrees/clean"), {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ id, confirm: true }),
-        });
-        const x = await r.json();
-        if (!r.ok) setNote(x.reason ? formatWorktreeReason(x.reason) : (x.error || dgT("worktree.cleanFail")));
-        else { setNote(dgT("worktree.cleaned")); load(); }
+        try {
+          const r = await fetch(graphUrl("/api/dsh-graph/worktrees/clean"), {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ id, confirm: true }),
+          });
+          const x = await r.json();
+          if (!isCurrent()) return;
+          if (!r.ok || x.ok === false) setNote(x.reason ? formatWorktreeReason(x.reason) : (x.error || dgT("worktree.cleanFail")));
+          else { setNote(dgT("worktree.cleaned")); load(); }
+        } catch (error) {
+          if (isCurrent()) setNote(dgT("worktree.cleanFail") + ": " + String(error?.message ?? error));
+        } finally {
+          cleaningRef.current = false; if (isCurrent()) setCleaning(false);
+        }
       };
       if (!items.length && !note) return null;
       return h("div", { style: S.modalSection },
@@ -534,7 +551,7 @@
             h("div", null, `${x.status === "candidate" ? "✅" : "🔒"} ${x.path}`),
             h("div", { style: S.meta }, `${x.branch || "(detached)"} · ${x.head || "unknown"} · ${formatWorktreeReason(x.reason)}`),
             x.status === "candidate"
-              ? h("button", { className: "dg-btn", style: S.btnPrimary, onClick: () => clean(x.id) }, dgT("worktree.confirmClean"))
+              ? h("button", { className: "dg-btn", style: S.btnPrimary, disabled: cleaning, onClick: () => clean(x.id) }, dgT("worktree.confirmClean"))
               : null,
           ),
         ),
@@ -883,7 +900,74 @@
         note ? h("div", { style: { ...S.meta, marginTop: 4, fontSize: 11, color: noteColor } }, note.text) : null);
     }
 
-    function GoalModal(props) {
+    // i18n-keep(category-a)：执行中目标中途指令（引导与重要打断）组件。
+function InProgressInstructionBox(props) {
+  const [text, setText] = React.useState("");
+  const [busy, setBusy] = React.useState(false);
+  const [msg, setMsg] = React.useState("");
+  const send = (delivery) => {
+    const t = String(text || "").trim();
+    if (!t) return;
+    setBusy(true);
+    setMsg("");
+    fetch("/api/dsh-graph-autopilot/control", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ workspace: props.workspace, action: "instruction", goal: props.goalId, text: t, delivery }),
+    })
+      .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
+      // i18n-keep(category-a)：指令响应结果提示。
+      .then(({ ok, d }) => {
+        if (!ok || d?.ok === false) {
+          setMsg("❌ " + (d?.error ?? "指令发送失败"));
+        } else {
+          setText("");
+          setMsg(delivery === "interrupt" ? "⚡ 重要打断指令已下发" : "💡 引导指令已投递");
+        }
+      })
+      // i18n-keep(category-a)：指令网络异常提示。
+      .catch((e) => setMsg("❌ 网络错误: " + (e?.message ?? e)))
+      .finally(() => setBusy(false));
+  };
+  return h("div", {
+    style: { ...S.modalSection, border: "1px dashed rgba(255,200,80,.4)", borderRadius: 6, padding: "8px 10px", background: "rgba(255,200,80,.04)" },
+  },
+    // i18n-keep(category-a)：中途指令标题栏。
+    h("div", { style: { ...S.modalH, display: "flex", alignItems: "center", gap: 6, color: "#ffd28a" } },
+      h("span", null, "💬 中途指令"),
+      h("span", { style: { fontSize: 10, opacity: 0.75, fontWeight: "normal" } }, "执行中动态引导或重要打断子代理")
+    ),
+    // i18n-keep(category-a)：中途指令输入框与发送按钮。
+    h("div", { style: { display: "flex", gap: 6, marginTop: 4 } },
+      h("input", {
+        style: { ...ES_INPUT, flex: 1 },
+        placeholder: "输入中途调整或补充要求（引导=温和队列，打断=高优先级）",
+        value: text,
+        disabled: busy,
+        onChange: (e) => setText(e.target.value),
+        onKeyDown: (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send("guide"); } },
+      }),
+      // i18n-keep(category-a)：引导指令按钮。
+      h("button", {
+        style: { ...S.btn, fontSize: 11, padding: "2px 8px", background: "rgba(60,140,80,.25)", borderColor: "rgba(80,180,100,.5)" },
+        disabled: busy || !text.trim(),
+        title: "以温和引导方式插入子代理指令队列",
+        onClick: () => send("guide"),
+      }, "💡 引导"),
+      // i18n-keep(category-a)：打断指令按钮。
+      h("button", {
+        style: { ...S.btn, fontSize: 11, padding: "2px 8px", background: "rgba(220,60,60,.25)", borderColor: "rgba(240,80,80,.5)", color: "#ff8b8b" },
+        disabled: busy || !text.trim(),
+        title: "以高优先级打断形式插入对话",
+        onClick: () => send("interrupt"),
+      }, "⚡ 打断")
+    ),
+    msg && h("div", { style: { fontSize: 11, marginTop: 4, color: msg.startsWith("❌") ? "#e05a5a" : "#9fe3b1" } }, msg)
+  );
+}
+
+function GoalModal(props) {
       useLocaleRevision();
       const [state, setState] = React.useState({ loading: true });
       const [tab, setTab] = React.useState("detail"); // "detail" | "worktree" | "results" | "context" | "exec" | "activity"
@@ -899,13 +983,19 @@
       const [typeNote, setTypeNote] = React.useState(null);
       // g-148：load 提升到组件体，供 AcceptFeedback 通过 onRefresh 回调刷新详情
       const aliveRef = React.useRef(true);
+      const requestRef = React.useRef({ goal: props.id, sequence: 0 });
+      if (requestRef.current.goal !== props.id) requestRef.current = { goal: props.id, sequence: 0 };
       const lastWorktreesRef = React.useRef({});
       const removedWorktreesRef = React.useRef({});
-      const load = React.useCallback(() =>
-        fetch(graphUrl("/api/dsh-graph/goal", { id: props.id }))
+      const load = React.useCallback(() => {
+        if (requestRef.current.goal !== props.id) return Promise.resolve();
+        const owner = requestRef.current;
+        const sequence = ++owner.sequence;
+        const isCurrent = () => aliveRef.current && requestRef.current === owner && owner.sequence === sequence;
+        return fetch(graphUrl("/api/dsh-graph/goal", { id: props.id }))
           .then((r) => r.json())
           .then((data) => {
-            if (!aliveRef.current) return;
+            if (!isCurrent()) return;
             const wt = data.worktrees;
             if (wt?.status === "ok") {
               const next = { ...wt, items: { ...wt.items } };
@@ -926,13 +1016,16 @@
             }
             setState({ loading: false, data });
           })
-          .catch((e) => aliveRef.current && setState({ loading: false, error: String(e) })),
+          .catch((e) => isCurrent() && setState({ loading: false, error: String(e) }));
+      },
       [props.id]);
       React.useEffect(() => {
         aliveRef.current = true;
+        setState({ loading: true });
+        lastWorktreesRef.current = {}; removedWorktreesRef.current = {};
         load();
         const t = setInterval(load, 20000);
-        return () => { aliveRef.current = false; clearInterval(t); };
+        return () => { aliveRef.current = false; requestRef.current.sequence++; clearInterval(t); };
       }, [load]);
 
       // g-219：删除卡片后局部移除（不整体重新 load 弹窗，避免丢未保存状态/闪烁/焦点丢失）。
@@ -1142,7 +1235,7 @@
           // g-170：「✏️ 判据」编辑入口放在小节标题处（负责人 2026-08-25 指示），点击打开判据编辑弹窗
           crit != null ? sectionBlock("c", dgT("section.criteria"), crit,
             !isPlaceholder(crit) && ["ready", "in_progress", "review", "delivered"].includes(status)
-              ? h(CriteriaChecklist, { goalId: props.id, crit, att, status: (d && d.status) ?? props.status ?? null, onClose: props.onClose })
+              ? h(CriteriaChecklist, { goalId: props.id, workspace: props.workspace, crit, att, status: (d && d.status) ?? props.status ?? null, onClose: props.onClose, onRefresh: load })
               : null, true,
             h("button", {
               style: { ...S.btnPrimary, fontSize: 11, padding: "1px 6px", marginLeft: 6, verticalAlign: "middle", opacity: 1 },
@@ -1150,6 +1243,9 @@
               title: dgT("section.criteriaEditTooltip"),
               onClick: (e) => { e.stopPropagation(); setCriteriaOpen(true); },
             }, dgT("common.edit"))) : null,
+          status === "in_progress"
+            ? h(InProgressInstructionBox, { key: "inprogress-instruction", goalId: props.id, workspace: props.workspace })
+            : null,
           (d.cards ?? []).length
             ? h("div", { key: "k", style: S.modalSection },
                 h("div", { style: S.modalH }, dgT("section.infoCollect")),
